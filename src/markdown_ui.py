@@ -16,7 +16,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Graphene, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Graphene, Gtk, Pango  # noqa: E402
 
 _image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-image")
 _web_image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-image")
@@ -589,6 +589,17 @@ def markdown_label(text=""):
     return label
 
 
+def text_copy_button(tooltip, get_text):
+    button = Gtk.Button(
+        icon_name="edit-copy-symbolic", tooltip_text=tooltip, has_frame=False,
+        css_classes=["copy-button", "muted"],
+    )
+    button.connect(
+        "clicked", lambda button: button.get_clipboard().set(GObject.Value(str, get_text()))
+    )
+    return button
+
+
 def activate_markdown_link(label, uri):
     if not uri.startswith("#"):
         return False
@@ -814,11 +825,32 @@ class MarkdownTable(HorizontalScrollFrame):
 _INLINE_PROSE_MARKUP = re.compile(r"[\\`*_~=^$<&@\[]|https?://|www\.")
 
 
+def plain_prose_span(text, offset):
+    """Find the plain paragraph containing a potential history split."""
+    start = text.rfind("\n\n", 0, offset)
+    start = start + 2 if start >= 0 else 0
+    end = text.find("\n\n", offset)
+    end = len(text) if end < 0 else end
+    paragraph = text[start:end]
+    if (
+        "|" in paragraph
+        or _INLINE_PROSE_MARKUP.search(paragraph)
+        or list(prose_blocks(paragraph)) != [("prose", paragraph)]
+    ):
+        return None
+    return start, end
+
+
 def _wrapped_fragments(text, wrap_boundary):
     """Yield source offsets and display text at natural line breaks."""
     start = 0
     while len(text) - start > 2048:
-        end = start + wrap_boundary(text[start : start + 2048])
+        sample = text[start : start + 2048]
+        # Pango's character wrapping is expensive on long runs without word breaks.
+        # Keep those runs smaller when the current width allows a natural split.
+        short = sample[:512]
+        size = wrap_boundary(short) if not any(map(str.isspace, short)) else len(short)
+        end = start + (size if size < len(short) else wrap_boundary(sample))
         yield start, text[start:end].removesuffix("\n").rstrip(" ")
         start = end
     yield start, text[start:]
@@ -867,8 +899,15 @@ class _WrappedBoxLayout(Gtk.BoxLayout):
         Gtk.BoxLayout.do_allocate(self, widget, width, height, baseline)
         if width > 0 and width != widget._wrap_width and widget._wrap_breaks:
             widget._wrap_width = width
-            if not widget._rewrap_id:
-                widget._rewrap_id = GLib.idle_add(widget._rewrap)
+            if widget.streaming:
+                if not widget._rewrap_id:
+                    widget._rewrap_id = GLib.idle_add(widget._rewrap)
+            else:
+                # A window drag can deliver a new width every frame. Rebuild the
+                # fragment boundaries once after the drag pauses.
+                if widget._rewrap_id:
+                    GLib.source_remove(widget._rewrap_id)
+                widget._rewrap_id = GLib.timeout_add(100, widget._rewrap)
 
 
 class MarkdownText(Gtk.Box):
@@ -907,7 +946,7 @@ class MarkdownText(Gtk.Box):
             self._wrap_breaks[sample] = end or len(sample)
         return self._wrap_breaks[sample]
 
-    def prepend_prose(self, text, width):
+    def prepend_prose(self, text, width, *, loaded_from=0):
         """Yield between preparing and revealing the pieces of one archived paragraph."""
         if (
             len(text) < 8192
@@ -922,12 +961,19 @@ class MarkdownText(Gtk.Box):
 
         # Find real wrap boundaries from the start, then reveal from the end.
         # Keep the same MarkdownText so resize rewraps the visible text together.
+        if self._rewrap_id:
+            GLib.source_remove(self._rewrap_id)
+            self._rewrap_id = 0
+            self._wrap_breaks.clear()
         self._wrap_width = width
         fragments = []
         for piece in _wrapped_fragments(text, self._wrap_boundary):
             fragments.append(piece)
             yield False
 
+        if loaded_from:
+            # Replace the provisional tail with lines wrapped from the true paragraph start.
+            self.set_text("")
         self.add_css_class("markdown-fragmented")
         for start, value in reversed(fragments):
             if self._wrap_width != width:
@@ -939,7 +985,9 @@ class MarkdownText(Gtk.Box):
             self.prepend(label)
             self.blocks.insert(0, ("fragment", label, value))
             self._source_text = text[start:]
-            yield True
+            if not loaded_from or start < loaded_from:
+                loaded_from = 0
+                yield True
 
     def set_text(self, text, *, finished=False):
         if finished and self.streaming:
@@ -1093,8 +1141,18 @@ def render_markdown_block(
             content.add_css_class("markdown-quote-content")
             title = Gtk.Label(label="Note:" if kind == "note" else "Quote:", xalign=0)
             title.add_css_class("dim-label")
-            content.append(title)
-            content.append(MarkdownText(images=images))
+            body = MarkdownText(images=images)
+            if kind == "quote":
+                header = Gtk.Box()
+                title.set_hexpand(True)
+                header.append(title)
+                copy_button = text_copy_button("Copy quote", lambda: body._source_text)
+                copy_button.add_css_class("block-copy-button")
+                header.append(copy_button)
+                content.append(header)
+            else:
+                content.append(title)
+            content.append(body)
             widget.set_child(content)
             widget.add_css_class("markdown-quote")
         widget.get_child().get_last_child().set_text(value)
@@ -1179,6 +1237,11 @@ def append_code_block(parent, text, language=""):
     label.add_css_class("code-block")
     frame = HorizontalScrollFrame(label)
     frame.add_css_class("code-block-frame")
+    copy_button = text_copy_button("Copy code", label.get_text)
+    copy_button.add_css_class("block-copy-button")
+    copy_button.set_halign(Gtk.Align.END)
+    copy_button.set_valign(Gtk.Align.START)
+    frame.overlay.add_overlay(copy_button)
     if parent is not None:
         parent.append(frame)
     return frame, label

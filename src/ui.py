@@ -20,6 +20,8 @@ from markdown_ui import (
     append_code_block,
     append_markdown,
     load_picture,
+    plain_prose_span,
+    text_copy_button,
 )
 from model_server import (
     DOWNLOADING_MODEL,
@@ -335,7 +337,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
 .message-time:focus-within {
     opacity: 1;
 }
-.message-copy-button {
+.copy-button {
     min-width: 0;
     min-height: 0;
     padding: 4px;
@@ -344,15 +346,15 @@ window.lopaca-main, .transcript-scroll, .transcript {
     background-image: none;
     box-shadow: none;
 }
-.message-copy-button:hover {
+.copy-button:hover {
     background-color: alpha(@theme_fg_color,0.15);
     color: alpha(@window_fg_color,0.80);
 }
-.message-copy-button:active {
+.copy-button:active {
     background-color: alpha(@theme_fg_color,0.25);
     color: @window_fg_color;
 }
-.message-copy-button image {
+.copy-button image {
     -gtk-icon-size: 1em;
 }
 .thinking {
@@ -417,6 +419,14 @@ window.lopaca-main, .transcript-scroll, .transcript {
 .markdown-quote-content {
     border-spacing: 4px;
 }
+.block-copy-button {
+    opacity: 0;
+}
+.code-block-frame:hover .block-copy-button,
+.markdown-quote:hover > box > box > .block-copy-button,
+.block-copy-button:focus-visible {
+    opacity: 1;
+}
 .code-block-frame {
     background-color: alpha(@theme_fg_color,0.035);
     border: 1px solid alpha(@theme_fg_color,0.20);
@@ -425,6 +435,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
 }
 .code-block {
     font-family: monospace;
+    line-height: 1.16em;
 }
 .markdown-table {
     border: 1px solid @borders;
@@ -1109,7 +1120,9 @@ class ChatWindow(Adw.ApplicationWindow):
         # Resolve the relative font size first, then align baselines to pixels.
         css = CSS
         if Gtk.check_version(4, 16, 0) is None:
-            css = css.replace("line-height: 1.4em", "line-height: round(1.4em, 1px)")
+            css = re.sub(r"line-height: ([\d.]+em)", r"line-height: round(\1, 1px)", css)
+        else:
+            css = css.replace("line-height: 1.16em", "line-height: normal")
         provider.load_from_string(css)
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
@@ -1134,6 +1147,28 @@ class ChatWindow(Adw.ApplicationWindow):
             while child is not None:
                 pending.append(child)
                 child = child.get_next_sibling()
+
+    def _transcript_pointer_event(self, controller, _event):
+        # Selectable labels claim the click gesture, but capture still sees its release.
+        event = controller.get_current_event()
+        if (
+            isinstance(event, Gdk.ButtonEvent)
+            and event.get_event_type() == Gdk.EventType.BUTTON_RELEASE
+            and event.get_button() == 1
+        ):
+            GLib.idle_add(self._restore_prompt_focus)
+        return False
+
+    def _restore_prompt_focus(self):
+        focused = self.get_focus()
+        if (
+            isinstance(focused, Gtk.Label)
+            and focused.is_ancestor(self.transcript)
+            and focused.get_selectable()
+            and not focused.get_selection_bounds()[0]
+        ):
+            self.prompt.grab_focus()
+        return GLib.SOURCE_REMOVE
 
     def _build_ui(self):
         clicks = Gtk.GestureClick()
@@ -1250,12 +1285,19 @@ class ChatWindow(Adw.ApplicationWindow):
         main.append(header)
         self.transcript = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.transcript.add_css_class("transcript")
+        transcript_pointer = Gtk.EventControllerLegacy()
+        transcript_pointer.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        transcript_pointer.connect("event", self._transcript_pointer_event)
+        self.transcript.add_controller(transcript_pointer)
         self.transcript_scroll = Gtk.ScrolledWindow()
         self.transcript_scroll.add_css_class("main-transcript-scroll")
         self.transcript_scroll.add_css_class("transcript-scroll")
         self.transcript_scroll.add_css_class("undershoot-bottom")
         self.transcript_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.transcript_scroll.set_child(TranscriptViewport(child=self.transcript))
+        # Selecting text in a partly visible bubble should not move the transcript.
+        self.transcript_scroll.set_child(
+            TranscriptViewport(child=self.transcript, scroll_to_focus=False)
+        )
         self.transcript_scroll.set_vexpand(True)
         main.append(self.transcript_scroll)
         adjustment = self.transcript_scroll.get_vadjustment()
@@ -1755,7 +1797,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._sync_native_scroll(child)
             child = child.get_next_sibling()
 
-    def _prepare_native_scroll(self, controller, _dx, _dy):
+    def _prepare_native_scroll(self, controller, _dx, dy):
         # GTK ignores adjustment changes during overshoot deceleration. Cancel
         # that animation, then resync its unclamped position with the scrollbar.
         # Propagate the event so GTK supplies the native scrolling and edge glow.
@@ -1766,6 +1808,9 @@ class ChatWindow(Adw.ApplicationWindow):
         scroll.get_vadjustment().emit("value-changed")
         if kinetic:
             scroll.set_kinetic_scrolling(True)
+        if scroll is self.transcript_scroll and dy < 0 and self._earlier_prose is not None:
+            self.follow_output = False
+            self._schedule_older_history(scroll.get_vadjustment())
         return False
 
     def _adjustment_value_changed(self, adjustment):
@@ -1778,14 +1823,25 @@ class ChatWindow(Adw.ApplicationWindow):
             self.follow_output = self._is_near_bottom(adjustment)
             self._schedule_older_history(adjustment)
 
+    def _history_needs_page(self, adjustment):
+        viewport = adjustment.get_page_size()
+        return viewport > 0 and (
+            self._history_needs_scroll_room(adjustment)
+            or (not self.follow_output and adjustment.get_value() < viewport)
+        )
+
+    def _history_needs_scroll_room(self, adjustment):
+        # A tiny scrollbar can leave a partially loaded reply effectively at the bottom.
+        reserve = 96 if self._earlier_prose is not None else 1
+        return adjustment.get_upper() - adjustment.get_page_size() <= reserve
+
     def _schedule_older_history(self, adjustment):
         if (
             self._history_load_id is None
             and self._prepend_upper is None
             and self._history_reveal_id is None
             and (self._history_start or self._earlier_prose)
-            and not self.follow_output
-            and adjustment.get_value() < adjustment.get_page_size()
+            and self._history_needs_page(adjustment)
         ):
             # Keep work out of the wheel handler. Wait for GTK to lay out
             # each prepend before considering another.
@@ -1794,14 +1850,14 @@ class ChatWindow(Adw.ApplicationWindow):
             )
 
     def _adjustment_changed(self, adjustment):
-        if self._prepend_upper is not None and adjustment.get_upper() > self._prepend_upper:
+        if self._prepend_upper is not None and adjustment.get_upper() != self._prepend_upper:
             shift = adjustment.get_upper() - self._prepend_upper
             self._set_scroll_value(adjustment, adjustment.get_value() + shift)
             self._prepend_upper = None
-            self._schedule_older_history(adjustment)
         elif self.follow_output:
             # Anchor the bottom as GTK lays out newly loaded images and text.
             self._set_scroll_value(adjustment, adjustment.get_upper() - adjustment.get_page_size())
+        self._schedule_older_history(adjustment)
 
     def show_chat(self, chat, folder):
         # Release the sidebar row before refresh removes it and GTK moves focus.
@@ -2078,6 +2134,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 return True
             scroll.set_opacity(1)
             self._history_reveal_id = None
+            self._schedule_older_history(scroll.get_vadjustment())
             return False
 
         # Allow layout and its deferred scroll update before exposing the rebuilt viewport.
@@ -2085,16 +2142,19 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _prepend_history(self, adjustment):
         self._history_load_id = None
-        if self.follow_output or adjustment.get_value() >= adjustment.get_page_size():
+        if not self._history_needs_page(adjustment):
             return False
+        underfilled = self._history_needs_scroll_room(adjustment)
         # Keep the current rows in place on screen when older rows gain height.
-        self._prepend_upper = adjustment.get_upper()
+        self._prepend_upper = None if underfilled else adjustment.get_upper()
         if self._earlier_prose is not None:
             grew = next(self._earlier_prose, None)
             if grew is not None:
                 if not grew:
                     self._prepend_upper = None
                     self._schedule_older_history(adjustment)
+                else:
+                    self._wait_for_history_layout(adjustment)
                 return False
             self._earlier_prose = None
         if not self._history_start:
@@ -2110,18 +2170,42 @@ class ChatWindow(Adw.ApplicationWindow):
             self.transcript.prepend(header)
         wrapper = self._append_history_message(message, attach=False, page_prose=True)
         self.transcript.insert_child_after(wrapper.message_row, header)
+        self._wait_for_history_layout(adjustment)
         return False
+
+    def _wait_for_history_layout(self, adjustment):
+        # A rewrap can leave the total height unchanged, so "changed" alone
+        # cannot tell us when to release the prepend guard.
+        if self._history_load_id is not None:
+            GLib.source_remove(self._history_load_id)
+        self._history_load_id = GLib.timeout_add(
+            34, self._finish_history_layout, adjustment, priority=GLib.PRIORITY_LOW
+        )
+
+    def _finish_history_layout(self, adjustment):
+        self._history_load_id = None
+        if self._prepend_upper == adjustment.get_upper():
+            self._prepend_upper = None
+        self._adjustment_changed(adjustment)
+        return GLib.SOURCE_REMOVE
 
     def _append_history_message(self, message, *, attach, page_prose):
         role = message.get("role")
         text = message.get("content", "")
         earlier = ""
-        if page_prose and role == "assistant" and len(text) > 16000:
-            text = self.controller.visible_answer(text)
+        inside = None
+        if page_prose and role == "assistant" and len(text) > 32000:
+            full_text = text = self.controller.visible_answer(text)
             # Fences, notes and reference definitions can affect later paragraphs.
             if not re.search(r"!\[|[`~<>]|^ {0,3}\[.+?\]:|^ {4}|^\t", text, re.MULTILINE):
-                split = text.rfind("\n\n", 0, len(text) - 2000)
-                if split > 0:
+                tail = len(text) - 16800
+                split = text.rfind("\n\n", 0, tail)
+                if tail - split > 16000 and (span := plain_prose_span(text, tail)):
+                    start, end = span
+                    if tail < end:
+                        earlier, text = text[:start], text[tail:end]
+                        inside = full_text[start:end], tail - start, full_text[end:]
+                elif split > 0:
                     earlier, text = text[:split], text[split + 2 :]
         wrapper = self.append_message(
             role,
@@ -2132,17 +2216,24 @@ class ChatWindow(Adw.ApplicationWindow):
             attach=attach,
             attachments=message.get("attachments", ()),
         )
-        if earlier:
-            wrapper.message_row.message_text = earlier + "\n\n" + text
-            self._earlier_prose = self._older_prose_sections(wrapper, earlier)
+        if inside and inside[2]:
+            append_markdown(wrapper, inside[2])
+        if earlier or inside:
+            wrapper.message_row.message_text = full_text
+            self._earlier_prose = self._older_prose_sections(wrapper, earlier, inside)
         return wrapper
 
     @staticmethod
-    def _older_prose_sections(wrapper, text):
+    def _older_prose_sections(wrapper, text, inside=None):
         first_body = wrapper.get_first_child().get_next_sibling()
         if first_body.has_css_class("thinking"):
             first_body = first_body.get_next_sibling()
         after = first_body.get_prev_sibling()
+        if inside:
+            paragraph, loaded_from, _ = inside
+            yield from first_body.prepend_prose(
+                paragraph, first_body.get_width(), loaded_from=loaded_from
+            )
         # Reveal from the nearest paragraph backwards. A large plain paragraph
         # prepares natural line breaks before adding its labels individually.
         for paragraph in reversed(text.split("\n\n")):
@@ -2222,14 +2313,7 @@ class ChatWindow(Adw.ApplicationWindow):
             halign=Gtk.Align.END if role == "user" else Gtk.Align.START,
             css_classes=["message-time"],
         )
-        copy_button = Gtk.Button(
-            icon_name="edit-copy-symbolic", tooltip_text="Copy message", has_frame=False,
-            css_classes=["message-copy-button", "muted"],
-        )
-        copy_button.connect(
-            "clicked",
-            lambda button: button.get_clipboard().set(GObject.Value(str, row.message_text)),
-        )
+        copy_button = text_copy_button("Copy message", lambda: row.message_text)
         for widget in (copy_button, time_label) if role == "user" else (time_label, copy_button):
             footer.append(widget)
         column.append(footer)
