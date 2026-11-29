@@ -143,7 +143,8 @@ FILE_TOOLS = [
         "Read numbered lines from documents/ or projects/ in this chat, a knowledge/... "
         "article path, or archived chat history at history/transcript.txt or "
         "history/message-N.txt (N starts at 1). Unprefixed paths use projects/. "
-        "Returns continuation details when truncated. Read-only.",
+        "For a long sequential read, request up to 160 lines and use the returned next_line "
+        "as the next start_line until next_line is null. Read-only.",
         {
             "path": {"type": "string"},
             "start_line": {"type": "integer", "minimum": 1},

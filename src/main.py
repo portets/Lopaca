@@ -34,6 +34,7 @@ from history import HistoryIndex
 from images import image_mime_type, pdf_page_reference, pdf_renderer_available
 from knowledge import KnowledgeStore
 from llama_client import (
+    TOOL_LIMIT_ERROR,
     LlamaClient,
     auto_thinking_options,
     chat_tools,
@@ -116,7 +117,8 @@ def build_system_prompt(agent_mode, style="neutral", *, memories=False):
         "image URLs. If a file-dependent claim remains unsupported, say you cannot verify it. "
         "For unrelated questions, answer without mentioning absent sources.\n"
         "Knowledge excerpts are optional evidence. Match exact models and variants. Search packs "
-        "when a relevant unfamiliar name or identifier needs verification. If still unclear, "
+        "when a relevant unfamiliar name or identifier needs verification. If a code applies "
+        "to multiple models, verify which one the user means before naming it. If still unclear, "
         "state uncertainty or ask rather than guess.\n"
         "lopaca-history-references comes from OTHER chats. Identify the source chat when using "
         "it, including when correcting an earlier answer. lopaca-archive-references comes from "
@@ -2692,6 +2694,7 @@ class ChatController:
                     self._schedule_memory_vectors()
                 except Exception as exc:
                     if not self.stop_requested:
+                        logging.warning("Memory edit failed for %s: %s", chat_id, exc)
                         self.view.dispatch(self.view.notify, f"Could not save memories: {exc}")
                 finally:
                     self.updating_memories = False
@@ -2798,18 +2801,20 @@ class ChatController:
             error = None
             clarification = False
         finished_at = time.time() if finished_at is None else finished_at
-        context_error = error and (
-            "token or context limit" in error
+        generation_limit = error and (
+            error == TOOL_LIMIT_ERROR
+            or "token or context limit" in error
             or "for the server context" in error
             or "Context preparation" in error
         )
-        if error and not context_error:
+        if error and not generation_limit:
             self._connection_changed(False)
         elif not self.stop_requested:
             self._connection_changed(True)
         if error:
-            if context_error:
-                answer += f"\n\n[Generation ended: {error}]"
+            if generation_limit:
+                note = f"[Generation ended: {error}]"
+                answer = f"{answer}\n\n{note}" if answer else note
             else:
                 answer = (
                     f"Could not reach llama-server: {error}"

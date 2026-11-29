@@ -34,6 +34,7 @@ from rag import (
 from settings import APP_DIR
 
 _MALFORMED_TOOL_NOTE = "*Model made a malformed tool call.*"
+TOOL_LIMIT_ERROR = "The tool-call limit was reached before the model finished its answer."
 _KNOWLEDGE_REFERENCES = re.compile(
     r"<lopaca-knowledge-references>.*?</lopaca-knowledge-references>", re.DOTALL
 )
@@ -798,11 +799,7 @@ class LlamaClient:
                 if error or stopped() or not calls:
                     return answer, reasoning, error
                 if turn == self.settings.max_tool_rounds:
-                    return (
-                        answer,
-                        reasoning,
-                        "The tool-call limit was reached before the model finished its answer.",
-                    )
+                    return answer, reasoning, TOOL_LIMIT_ERROR
                 turn += 1
                 history.append(
                     {

@@ -17,9 +17,10 @@ To install:
 ./install.sh
 ```
 Or right click and run as program. May need to check Properties/Executable as Program first.\
-Installs to ~/.local/share/lopaca/app/ with a shortcut menu entry at ~/.local/share/applications/app.lopaca.Lopaca.desktop.\
-Then just run it using your menu shortcut.
 
+Installs to ~/.local/share/lopaca/app/ with a shortcut menu entry at ~/.local/share/applications/app.lopaca.Lopaca.desktop.\
+
+Then just run it using your menu shortcut.\ 
 To uninstall, run `./uninstall.sh`. You can keep your chats and settings or delete all Lopaca data.
 
 # Local documents
