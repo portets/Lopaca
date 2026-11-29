@@ -6,7 +6,7 @@ Should run out of the box on any recent(2025+) Gnome-based distro, no extra pack
 Python 3.13+ is required. For any recent Debian-based distros WITHOUT gnome you should only need to run:
 ```
 sudo apt update && sudo apt install python3-gi gir1.2-adw-1
-
+```
 # Usage
 To run:
 ```
