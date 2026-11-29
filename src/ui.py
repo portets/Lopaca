@@ -294,7 +294,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
     -gtk-secondary-caret-color: transparent;
 }
 .user-message {
-    background-color: alpha(@accent_bg_color,0.4);
+    background-color: alpha(@accent_bg_color,0.5);
 }
 .message-attachment-button {
     min-width: 0;

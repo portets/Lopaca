@@ -5,12 +5,9 @@ Lopaca is a llama-server GUI frontend written in python using standard libraries
 Should run out of the box on any recent(2025+) Gnome-based distro, no extra packages needed.\
 Python 3.13+ is required. For any recent Debian-based distros WITHOUT gnome you should only need to run:
 ```
-sudo apt install python3-gi gir1.2-adw-1
-```
-Edit src/settings.py if you need to change your server URL, default is currently latest llama-server default.
+sudo apt update && sudo apt install python3-gi gir1.2-adw-1
 
 # Usage
-Start an instance of llama-server with your favorite LLM. Mostly tested with Qwen3.5 9b, 3.6 27b and 3.8 27b.\
 To run:
 ```
 ./lopaca.sh
@@ -37,11 +34,11 @@ Retrieval uses SQLite FTS5/BM25, phrase and identifier matching, and filename/se
 **Model-Assisted Document Indexing** in App settings optionally allows the LLM to help process documents for better info retrieval. Very slow and depends on your model speed. Modest quality improvement. Recommended for t/s greater than 80.
 
 # TO-DO
+- More advanced agentic mode with more tools, web searching, etc
 - Make features list
 - Add Qwen Flash Next when llama-server gains moe-stream support
 
 # Further TO-DOs
-- More advanced agentic mode with more tools, web searching, etc
 - Add support for other llm servers
 - Windows and Mac support
 - Add Image and Code tabs, image can connect to stable-diffusion.cpp
