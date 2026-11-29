@@ -1745,13 +1745,7 @@ class ChatWindow(Adw.ApplicationWindow):
         )
         self.send_button.set_sensitive(can_send or can_stop)
         if self.busy:
-            steering = (
-                self.controller._generation_streaming
-                and self.controller.model_switch_target is None
-                and can_stop
-                and not self.controller.stop_requested
-                and self.chat["id"] == self._response_chat_id
-            )
+            steering = self.controller.can_steer(self.chat["id"])
             self.send_button.set_icon_name(
                 "go-up-symbolic" if can_send else "window-close-symbolic"
             )

@@ -681,7 +681,6 @@ class LlamaClient:
         on_context=None,
         on_context_trim=None,
         context_user_content=None,
-        on_waiting=None,
         expand_context=False,
         image_paths=(),
         pdf_pages=False,
@@ -732,8 +731,6 @@ class LlamaClient:
                 seed = secrets.randbelow(2**32 - 1)
                 if on_seed:
                     on_seed(seed)
-                if on_waiting:
-                    on_waiting()
                 part, thought, error, calls = self._stream_turn(
                     history,
                     preserve_thinking,
@@ -809,8 +806,6 @@ class LlamaClient:
                         "tool_calls": calls,
                     }
                 )
-                if on_waiting:
-                    on_waiting()
                 for call in calls:
                     if stopped():
                         return answer, reasoning, None

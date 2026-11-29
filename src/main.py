@@ -89,6 +89,7 @@ from settings import (
     CHAT_SETTING_DEFAULTS,
     EMBEDDING_DOWNLOAD,
     MODEL_DOWNLOADS,
+    MODEL_HARDWARE_WARNINGS,
     MODEL_RECOMMENDATIONS,
     VISION_DOWNLOADS,
     Settings,
@@ -198,7 +199,6 @@ class ChatController:
         self.busy = self.stop_requested = self.updating_memories = False
         self._steering_pending = False
         self._pending_messages = deque()
-        self._generation_streaming = False
         self._condensing_context = False
         self._generation_chat_id = None
         self._generation_context_used = None
@@ -688,6 +688,20 @@ class ChatController:
         base_config = config if custom_model else {**config, "mmproj": "", "mmproj_manual": False}
         parallel_vision = {}
         embedding_started = False
+        warnings_shown = set()
+
+        def warn_for_hardware(server):
+            rule = MODEL_RECOMMENDATIONS.get(server.get("recommendation"))
+            warning = rule.warning if rule else None
+            message = MODEL_HARDWARE_WARNINGS.get(warning)
+            if (
+                not installed
+                and message
+                and warning not in warnings_shown
+                and (warning != "cpu" or server.get("backend") == "cpu")
+            ):
+                warnings_shown.add(warning)
+                self.view.dispatch(self.view._show_alert, "Hardware warning", message)
 
         def prepare(stopped):
             nonlocal embedding_started
@@ -713,6 +727,7 @@ class ChatController:
                 nonlocal embedding_started
                 if installed or stop_download():
                     return
+                warn_for_hardware(server)
                 model = model_path(folder, key)
                 profile = server["recommendation"]
                 rule = MODEL_RECOMMENDATIONS[profile]
@@ -789,6 +804,8 @@ class ChatController:
                 self.download_embedding(automatic=True, profile=profile)
 
         def prepare_vision(paths, stopped):
+            if not stopped():
+                warn_for_hardware(paths)
             pending = parallel_vision.pop((paths["executable"], paths["model"]), None)
             if pending is None:
                 return self._prepare_model_vision(paths, stopped, download=not installed)
@@ -2155,20 +2172,22 @@ class ChatController:
         attachments = self._draft_attachments.pop(chat_id, ())
         self._drafts.pop(chat_id, None)
         self._pending_messages.append((chat_id, text, False, attachments))
-        if (
-            self.busy
-            and self.model_switch_target is None
-            and chat_id == self._generation_chat_id
-            and self._generation_streaming
-            and not self._generation_answer_complete
-            and not self._condensing_context
-            and not self.stop_requested
-            and not self._steering_pending
-        ):
+        if self.can_steer(chat_id):
             self._steering_pending = True
             self.stop()
         self._drain_messages()
         return True
+
+    def can_steer(self, chat_id):
+        return (
+            self.busy
+            and self.model_switch_target is None
+            and chat_id == self._generation_chat_id
+            and not self._generation_answer_complete
+            and not self._condensing_context
+            and not self.stop_requested
+            and not self._steering_pending
+        )
 
     def _send_message(self, chat_id, text, steering, attached):
         self.cancel_chat_warm()
@@ -2224,7 +2243,6 @@ class ChatController:
         self._generation_chat_id = chat_id
         self._generation_context_used = None
         self._generation_answer_complete = False
-        self._generation_streaming = False
         self._post_response_condensing = False
         self._generation_memory_review = None
         self._generation_thinking = self.thinking_parameters(chat_id, settings=settings)
@@ -2331,22 +2349,25 @@ class ChatController:
         ):
             if not self._pending_messages:
                 self._sync_chat_vision(self._next_model_chat())
-                return
+                break
             chat_id, text, steering, attachments = self._pending_messages[0]
             if not self.store.folder(chat_id).exists():
                 self._pending_messages.popleft()
                 continue
             # Wait for the copy results so the saved bubble describes what was attached.
             if any(not batch.done() for batch in attachments):
-                return
+                break
             attached = [path for batch in attachments for path in batch.result()]
             if self._attached_images(attached):
                 self._remember_chat_vision(chat_id)
             if self._sync_chat_vision(chat_id):
-                return
+                break
             self._pending_messages.popleft()
             if text or attached:
                 self._send_message(chat_id, text, steering, attached)
+        self.view.set_background_activity(
+            "prompt_queue", "Prompt queued" if self._pending_messages else "", 25,
+        )
 
     def _stream(
         self,
@@ -2474,18 +2495,11 @@ class ChatController:
         def answer_changed(text):
             nonlocal last_answer
             visible = self.visible_answer(text)
-            if visible:
-                self._generation_streaming = True
-                if not last_answer and resume_on_first_text:
-                    embeddings.resume_background()
+            if visible and not last_answer and resume_on_first_text:
+                embeddings.resume_background()
             if visible != last_answer:
                 self.view.dispatch(self.view.update_answer, visible)
                 last_answer = visible
-
-        def thinking(text):
-            if text.strip():
-                self._generation_streaming = True
-            self.view.dispatch(self.view.update_thinking, text)
 
         def expand(search_query):
             nonlocal expansion
@@ -2647,7 +2661,7 @@ class ChatController:
             messages,
             preserve_thinking,
             lambda: self.stop_requested,
-            thinking,
+            lambda text: self.view.dispatch(self.view.update_thinking, text),
             answer_changed,
             lambda context_used, tokens_per_second: self.view.dispatch(
                 self._update_inference_stats, context_used, tokens_per_second
@@ -2662,7 +2676,6 @@ class ChatController:
             on_context=self._set_context_processing,
             on_context_trim=context_trimmed,
             context_user_content=context_user_content,
-            on_waiting=lambda: setattr(self, "_generation_streaming", False),
             expand_context=self._generation_expanding,
             image_paths=images,
             pdf_pages=pdf_pages,

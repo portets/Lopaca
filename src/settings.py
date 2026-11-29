@@ -282,10 +282,18 @@ class ModelRecommendation:
     vision: bool = True
     embedding: bool = True
     launch_parameters: dict[str, int | float | str] = field(default_factory=dict)
+    warning: str | None = None
+
+
+MODEL_HARDWARE_WARNINGS = {
+    "cpu": "No compatible GPU detected, Lopaca may run slowly or not at all.",
+    "slow": "Low PC specs detected, CPU inference will be slow.",
+}
 
 
 # First match wins. Discounts are for reported VRAM and RAM minor discrepancies.
 # Vision and embedding control automatic setup. Users can install either manually.
+# Use warning="cpu" for a CPU backend warning or warning="slow" for a low-spec warning.
 # Example tier override: launch_parameters={"ctx-size": 65536, "fit-target": 512}.
 MODEL_TOTAL_VRAM_DISCOUNT_GIB = 1
 MODEL_FREE_VRAM_DISCOUNT_GIB = 2
@@ -541,6 +549,7 @@ MODEL_RECOMMENDATIONS = {
         better="27b-q2",
         vision=True,
         embedding=True,
+        warning="slow"
         ram_gib=32,
         launch_parameters={
             "ctx-size": 16384,
@@ -555,6 +564,7 @@ MODEL_RECOMMENDATIONS = {
         better="9b-q5",
         vision=True,
         embedding=False,
+        warning="cpu"
         launch_parameters={
             "ctx-size": 8192,
             "cache-ram": 1024,
