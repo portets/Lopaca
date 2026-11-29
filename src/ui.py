@@ -972,8 +972,9 @@ class TranscriptViewport(Gtk.Viewport):
 
 
 class StatusLabel(Gtk.Label):
-    def __init__(self, *, reserve_dots=False):
+    def __init__(self, tooltip, *, reserve_dots=False):
         super().__init__(xalign=0, ellipsize=Pango.EllipsizeMode.END, width_chars=1)
+        self.set_tooltip_text(tooltip)
         self.add_css_class("response-status")
         self.add_css_class("muted")
         self._reserve_dots = reserve_dots
@@ -991,7 +992,6 @@ class StatusLabel(Gtk.Label):
         self._message, self._animated = message, animated
         self._dots = 0
         self._render()
-        self.set_tooltip_text(message or None)
         self._start_timer()
 
     def _start_timer(self):
@@ -1072,6 +1072,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self._welcome_pending = False
         self._app_settings_dialog = None
         self._background_activities = {}
+        self._document_index_sources = set()
+        self._document_index_visible_until = 0
+        self._document_index_clear_timer = None
         self._notices = deque()
         self._notification_timer = None
         self._notification_deadline = 0
@@ -1266,11 +1269,11 @@ class ChatWindow(Adw.ApplicationWindow):
         status_row.add_css_class("composer-status")
         activities = Gtk.Box()
         activities.add_css_class("composer-activity")
-        self.status = StatusLabel(reserve_dots=True)
+        self.status = StatusLabel("Model status", reserve_dots=True)
         self.status.display(self._activity_status)
         self._status_separator = Gtk.Label(label="|", visible=False)
         self._status_separator.add_css_class("muted")
-        self._background_status = StatusLabel()
+        self._background_status = StatusLabel("Lopaca status")
         self._background_status.set_visible(False)
         for widget in (self.status, self._status_separator, self._background_status):
             activities.append(widget)
@@ -1585,6 +1588,36 @@ class ChatWindow(Adw.ApplicationWindow):
         else:
             self._background_activities.pop(source, None)
         self._refresh_background_status()
+
+    def set_document_indexing(self, active, source="keywords"):
+        if active == (source in self._document_index_sources):
+            return
+        was_indexing = bool(self._document_index_sources)
+        if active:
+            self._document_index_sources.add(source)
+        else:
+            self._document_index_sources.discard(source)
+        if was_indexing == bool(self._document_index_sources):
+            return
+        if self._document_index_clear_timer is not None:
+            GLib.source_remove(self._document_index_clear_timer)
+            self._document_index_clear_timer = None
+        if active:
+            self._document_index_visible_until = GLib.get_monotonic_time() + 650_000
+            self.set_background_activity("documents", "Indexing documents", 10)
+            return
+        remaining_ms = (self._document_index_visible_until - GLib.get_monotonic_time()) // 1000
+        if remaining_ms > 0:
+            self._document_index_clear_timer = GLib.timeout_add(
+                remaining_ms, self._clear_document_indexing
+            )
+        else:
+            self._clear_document_indexing()
+
+    def _clear_document_indexing(self):
+        self._document_index_clear_timer = None
+        self.set_background_activity("documents", "", 10)
+        return GLib.SOURCE_REMOVE
 
     def _refresh_background_status(self):
         if self._notices:

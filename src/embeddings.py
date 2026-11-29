@@ -65,11 +65,12 @@ def _vector_options(args):
 class RecallEmbeddings:
     """Keep one local embedding session and discard it when its configuration changes."""
 
-    def __init__(self, on_state_changed=None, *, server_busy=None):
+    def __init__(self, on_state_changed=None, *, server_busy=None, on_document_indexing=None):
         self._lock = threading.Lock()
         self._session = None
         self._closed = False
         self._on_state_changed = on_state_changed
+        self._on_document_indexing = on_document_indexing
         self._server_busy = server_busy
 
     def configure(self, config):
@@ -81,7 +82,7 @@ class RecallEmbeddings:
                 self._session = None
             if self._session is None and config:
                 self._session = _EmbeddingSession(
-                    config, self._on_state_changed, self._server_busy
+                    config, self._on_state_changed, self._server_busy, self._on_document_indexing
                 )
             if self._session and self._session.available:
                 return self._session
@@ -101,9 +102,12 @@ class RecallEmbeddings:
 
 
 class _EmbeddingSession:
-    def __init__(self, config, on_state_changed=None, server_busy=None):
+    def __init__(
+        self, config, on_state_changed=None, server_busy=None, on_document_indexing=None,
+    ):
         self.config = config
         self._on_state_changed = on_state_changed
+        self._on_document_indexing = on_document_indexing
         self._server_busy = server_busy or (lambda: False)
         self._stopped = threading.Event()
         self._background_allowed = threading.Event()
@@ -349,6 +353,15 @@ class _EmbeddingSession:
         return vectors
 
     def _prepare(self):
+        indexing_documents = False
+
+        def document_status(active):
+            nonlocal indexing_documents
+            if active != indexing_documents:
+                indexing_documents = active
+                if self._on_document_indexing:
+                    self._on_document_indexing(self, active)
+
         try:
             if not self._wait_for_chat_server():
                 return
@@ -366,16 +379,23 @@ class _EmbeddingSession:
                         job = next(iter(self._jobs))
                         del self._jobs[job]
                     else:
+                        document_status(False)
                         self._worker = None
                         return
                 if knowledge:
                     self._embed_knowledge(knowledge)
                     continue
                 path, table = job
+                documents = path.name == "documents.sqlite"
                 try:
-                    if path.is_file() and self._index_batch(path, table):
+                    more = path.is_file() and self._index_batch(
+                        path, table, on_indexing=document_status if documents else None
+                    )
+                    if more:
                         with self._lock:
                             self._jobs[job] = None
+                    elif documents:
+                        document_status(False)
                 except (
                     OSError,
                     HTTPException,
@@ -385,6 +405,8 @@ class _EmbeddingSession:
                     TypeError,
                     ValueError,
                 ):
+                    if documents:
+                        document_status(False)
                     if self.available and path.is_file():
                         with self._lock:
                             self._retry_at[job] = time.monotonic() + 30
@@ -398,6 +420,8 @@ class _EmbeddingSession:
                 self.close()
                 if self._on_state_changed:
                     self._on_state_changed(self)
+        finally:
+            document_status(False)
 
     def _wait_for_chat_server(self):
         while self.available and self._server_busy():
@@ -458,7 +482,7 @@ class _EmbeddingSession:
                 del self._passage_vectors[next(iter(self._passage_vectors))]
         return [vectors[key] for key in keys]
 
-    def _index_batch(self, path, table):
+    def _index_batch(self, path, table, *, on_indexing=None):
         memory = table == "memories"
         column = "text" if memory else "body"
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
@@ -484,6 +508,8 @@ class _EmbeddingSession:
             ).fetchall()
         if not batch or not self.available:
             return False
+        if on_indexing:
+            on_indexing(True)
         texts = [value if memory else zlib.decompress(value).decode() for _, value in batch]
         vectors = self._embed_passages(texts)
         if vectors is None:

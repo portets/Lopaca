@@ -156,6 +156,9 @@ class ChatController:
         self.recall_embeddings = RecallEmbeddings(
             lambda session: self.view.dispatch(self._embedding_changed, session),
             server_busy=lambda: self.model_server.busy,
+            on_document_indexing=lambda session, active: self.view.dispatch(
+                self._embedding_document_indexing, session, active,
+            ),
         )
         self._indexed_embedding_session = None
         self.knowledge = KnowledgeStore()
@@ -176,8 +179,7 @@ class ChatController:
             ),
             on_indexed=self.recall_embeddings.schedule,
             on_indexing=lambda active: self.view.dispatch(
-                self.view.set_background_activity, "documents",
-                "Indexing documents" if active else "", 10,
+                self.view.set_document_indexing, active,
             ),
         )
         self.history_index = HistoryIndex(
@@ -1183,6 +1185,7 @@ class ChatController:
         if session is self._indexed_embedding_session:
             return
         self._indexed_embedding_session = session
+        self.view.set_document_indexing(False, "vectors")
         self.view.refresh_retrieval_settings()
         if not session:
             if self.chat:
@@ -1202,6 +1205,10 @@ class ChatController:
     def embedding_ready(self):
         session = self._indexed_embedding_session
         return bool(session and session.ready)
+
+    def _embedding_document_indexing(self, session, active):
+        if session is self._indexed_embedding_session:
+            self.view.set_document_indexing(active, "vectors")
 
     def embedding_configured(self):
         return self._embedding_configuration() is not None
@@ -2004,8 +2011,8 @@ class ChatController:
             except OSError as exc:
                 self.view.dispatch(self.view.notify, f"Could not add documents: {exc}")
         if copied:
-            self.document_indexer.schedule(destination)
             self.view.dispatch(self.view.notify, "Documents added to this chat's folder")
+            self.document_indexer.schedule(destination)
         if missing:
             self.view.dispatch(
                 self.view._show_alert, "Document libraries required", "\n\n".join(sorted(missing))
