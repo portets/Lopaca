@@ -4925,25 +4925,31 @@ class ChatWindow(Adw.ApplicationWindow):
             "commands", "Running command" if self._running_commands else "", 15,
         )
 
-    def show_command_result(self, output, exit_code, note):
-        message = (
-            "Command completed successfully."
+    def show_command_result(self, state, output, exit_code, note, finished=True):
+        message = note or (
+            "Command exited with code 0."
             if exit_code == 0
             else f"Command failed with exit code {exit_code}."
         )
-        if note:
-            message += f"\n\n{note}"
-        elif output:
-            message += f"\n\n```text\n{output}\n```"
-        self.append_message("assistant", message)
-        self.set_command_running(False)
-        self.scroll_bottom()
-        return False
-
-    def show_command_error(self, error):
-        self.set_command_running(False)
-        self.notify(f"Command failed: {error}")
-        self.append_message("assistant", f"Command could not be started: {error}")
+        if state.pop("running", False):
+            self.set_command_running(False)
+        if self.chat["id"] != state["chat_id"]:
+            if finished and (exit_code != 0 or note):
+                self.notify(message)
+            return False
+        wrapper = state.get("wrapper")
+        if wrapper is None or wrapper.message_row.get_parent() is not self.transcript:
+            wrapper = self.append_message("assistant", "")
+            heading = MarkdownText()
+            wrapper.append(heading)
+            state.update(wrapper=wrapper, heading=heading, code=None)
+        state["heading"].set_text(message)
+        if output and state["code"] is None:
+            state["code"] = append_code_block(wrapper, output)
+        elif state["code"] is not None:
+            state["code"][1].set_text(output)
+            state["code"][0].set_visible(bool(output))
+        wrapper.message_row.message_text = f"{message}\n\n{output}" if output else message
         self.scroll_bottom()
         return False
 

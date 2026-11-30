@@ -2962,15 +2962,24 @@ class ChatController:
 
     def run_command(self, args):
         self.view.set_command_running(True)
-        cwd = self.store.projects(self.chat["id"])
-        threading.Thread(target=self._run_command, args=(args, cwd), daemon=True).start()
+        chat_id = self.chat["id"]
+        cwd = self.store.projects(chat_id)
+        threading.Thread(target=self._run_command, args=(args, cwd, chat_id), daemon=True).start()
 
-    def _run_command(self, args, cwd):
+    def _run_command(self, args, cwd, chat_id):
+        state = {"chat_id": chat_id, "running": True}
+
+        def show_output(output, stderr):
+            note = "Command reported an error or warning." if stderr else "Command output."
+            self.view.dispatch(
+                self.view.show_command_result, state, output[-5000:], None, note, False,
+            )
+
         try:
-            output, exit_code, note = run_command(args, cwd)
-            self.view.dispatch(self.view.show_command_result, output[-5000:], exit_code, note)
+            output, exit_code, note = run_command(args, cwd, on_output=show_output)
         except Exception as exc:
-            self.view.dispatch(self.view.show_command_error, str(exc))
+            output, exit_code, note = "", None, f"Command could not be run: {exc}"
+        self.view.dispatch(self.view.show_command_result, state, output[-5000:], exit_code, note)
 
 
 def main():

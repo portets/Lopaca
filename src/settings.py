@@ -287,7 +287,7 @@ class ModelRecommendation:
 
 MODEL_HARDWARE_WARNINGS = {
     "cpu": "No compatible GPU detected, Lopaca may run slowly or not at all.",
-    "slow": "Low PC specs detected, CPU inference will be slow.",
+    "slow": "Low PC specs detected, inference will be slow and lower quality.",
 }
 
 
@@ -549,7 +549,7 @@ MODEL_RECOMMENDATIONS = {
         better="27b-q2",
         vision=True,
         embedding=True,
-        warning="slow"
+        warning="slow",
         ram_gib=32,
         launch_parameters={
             "ctx-size": 16384,
@@ -564,7 +564,7 @@ MODEL_RECOMMENDATIONS = {
         better="9b-q5",
         vision=True,
         embedding=False,
-        warning="cpu"
+        warning="cpu",
         launch_parameters={
             "ctx-size": 8192,
             "cache-ram": 1024,

@@ -7,6 +7,7 @@ import locale
 import os
 import platform
 import re
+import selectors
 import shlex
 import shutil
 import stat
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from images import (
@@ -850,7 +852,12 @@ def parse_file_heredoc(command):
 
 
 def command_needs_terminal(args, cwd=None):
-    if not args or Path(args[0]).name.lower() not in {"python", "python3", "pypy", "pypy3"}:
+    if not args:
+        return False
+    executable = Path(args[0]).name.lower()
+    if executable in {"sudo", "doas", "su"}:
+        return True
+    if executable not in {"python", "python3", "pypy", "pypy3"}:
         return False
     for arg in args[1:]:
         if arg.startswith("-"):
@@ -897,42 +904,121 @@ def prepare_command(command):
     return [os.path.expanduser(arg) for arg in args], None  # noqa: PTH111
 
 
-def run_command(args, cwd):
-    """Run a reviewed command and return ``(output, exit_code, note)``."""
-    if command_needs_terminal(args, cwd):
-        terminals = (
-            ("xdg-terminal-exec", (f"--dir={cwd}", "--")),
-            ("x-terminal-emulator", ("-e",)),
-            ("ptyxis", ("--working-directory", str(cwd), "--")),
-            ("gnome-terminal", ("--",)),
-            ("konsole", ("-e",)),
-            ("xfce4-terminal", ("--execute",)),
-            ("xterm", ("-e",)),
-        )
+_TERMINAL_COMMAND = r"""
+result=$1
+shift
+printf '%s\n' "$$" > "$result.started" || exit 1
+trap 'exit 129' HUP
+trap 'printf "%s\n" "$?" > "$result"' EXIT
+"$@"
+status=$?
+printf '%s\n' "$status" > "$result"
+trap - EXIT
+if [ "$status" -ne 0 ]; then
+    printf '\nCommand failed with exit code %s. Press Enter to close.\n' "$status"
+    IFS= read -r ignored
+fi
+exit "$status"
+"""
+def _run_in_terminal(args, cwd):
+    terminals = (
+        ("xdg-terminal-exec", (f"--dir={cwd}", "--")),
+        ("x-terminal-emulator", ("-e",)),
+        ("ptyxis", ("--working-directory", str(cwd), "--")),
+        ("gnome-terminal", ("--",)),
+        ("konsole", ("-e",)),
+        ("xfce4-terminal", ("--execute",)),
+        ("xterm", ("-e",)),
+    )
+    with TemporaryDirectory(prefix="lopaca-command-") as directory:
+        result = Path(directory) / "result"
+        started = result.with_suffix(".started")
         for name, options in terminals:
             if terminal := shutil.which(name):
-                subprocess.Popen(
-                    [terminal, *options, *args],
+                launcher = subprocess.Popen(
+                    [terminal, *options, "/bin/sh", "-c", _TERMINAL_COMMAND,
+                     "lopaca-command", str(result), *args],
                     cwd=cwd,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
-                return "", 0, "Interactive program opened in a terminal window."
-        raise RuntimeError(
-            "Interactive program needs a terminal, but no terminal emulator was found."
-        )
-    result = subprocess.run(
-        args,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        shell=False,
+                break
+        else:
+            raise RuntimeError("This command needs a terminal, but no terminal emulator was found.")
+        deadline = time.monotonic() + 10
+        pid = None
+        while True:
+            launch_code = launcher.poll()
+            if result.is_file() and (status := result.read_text().strip()).isdecimal():
+                code = int(status)
+                note = f"Command failed with exit code {code}. See the terminal for details."
+                return "", code, note if code else None
+            if (
+                pid is None and started.is_file()
+                and (value := started.read_text().strip()).isdecimal()
+            ):
+                pid = int(value)
+            if pid is not None:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    if not result.is_file() or not result.read_text().strip().isdecimal():
+                        return "", None, "The terminal closed without reporting a result."
+            elif launch_code:
+                raise RuntimeError(f"The terminal launcher exited with code {launch_code}.")
+            elif time.monotonic() >= deadline:
+                raise RuntimeError("The terminal did not start the command.")
+            time.sleep(0.1)
+
+
+def run_command(args, cwd, *, on_output=None):
+    """Run a reviewed command and return its output, exit code and optional status."""
+    if command_needs_terminal(args, cwd):
+        return _run_in_terminal(args, cwd)
+    output = b""
+    dirty = wrote_stderr = False
+    next_update = 0
+    deadline = time.monotonic() + 120
+    with (
+        subprocess.Popen(
+            args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ) as process,
+        selectors.DefaultSelector() as selector,
+    ):
+        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+        while selector.get_map() or process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                return output.decode(errors="replace").strip(), None, "Command timed out."
+            events = selector.select(min(remaining, 0.1) if process.poll() is None else 0)
+            if not events and process.poll() is not None:
+                break  # A detached child can keep an output pipe open after the command exits.
+            for key, _ in events:
+                data = os.read(key.fd, 65536)
+                if not data:
+                    selector.unregister(key.fileobj)
+                    continue
+                dirty = True
+                output = (output + data)[-5000:]
+                if key.data == "stderr":
+                    if not wrote_stderr:
+                        next_update = 0  # Show the first diagnostic even during stdout progress.
+                    wrote_stderr = True
+            now = time.monotonic()
+            if on_output and dirty and now >= next_update and process.poll() is None:
+                on_output(output.decode(errors="replace").strip(), wrote_stderr)
+                dirty = False
+                next_update = now + 0.25
+        code = process.wait()
+    note = (
+        "Command reported an error or warning and exited with code 0."
+        if code == 0 and wrote_stderr else None
     )
-    return (result.stdout + result.stderr).strip(), result.returncode, None
+    return output.decode(errors="replace").strip(), code, note
 
 
 def _write_target(path, cwd):
