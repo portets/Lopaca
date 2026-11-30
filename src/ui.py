@@ -2336,7 +2336,10 @@ class ChatWindow(Adw.ApplicationWindow):
         if text:
             extractor = self.controller.commands_in if role == "assistant" else None
             images = self._reply_images(self.chat["id"]) if role == "assistant" else None
-            append_markdown(wrapper, text, extractor, self._review_command, images=images)
+            append_markdown(
+                wrapper, text, extractor, self._review_command, images=images,
+                hide_wrappers=role == "assistant",
+            )
         if role == "user" and attachments:
             wrapper.append(self._message_attachment_button(self.chat["id"], attachments))
         if attach:
@@ -2496,7 +2499,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self.current_wrapper = self.append_message(
             "assistant", "", timestamp=timestamp, attach=chat_id == self.chat["id"]
         )
-        self.current_answer = MarkdownText(streaming=True, images=self._reply_images(chat_id))
+        self.current_answer = MarkdownText(
+            streaming=True, images=self._reply_images(chat_id), hide_wrappers=True
+        )
         self.current_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.current_content.add_css_class("streaming-response-current-content")
         self.current_content.append(self.current_answer)
@@ -2579,6 +2584,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 lambda text: self.controller.commands_in(text, self._response_chat_id),
                 self._review_command,
                 images=self.current_answer.images,
+                hide_wrappers=True,
             )
             self.current_content.append(self.current_answer)
             self._answer_committed += end
@@ -2632,6 +2638,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 self.controller.commands_in,
                 self._review_command,
                 images=self.current_answer.images,
+                hide_wrappers=True,
             )
         if self.current_thinking:
             self._collapse_thinking()
@@ -2937,8 +2944,8 @@ class ChatWindow(Adw.ApplicationWindow):
         add_switch(
             "allow_project_writes",
             "Allow Writing to Projects Folder",
-            "Let the model save files in this chat's projects folder. Turn off to review "
-            "file writes with command buttons.",
+            "Let the model create and edit files in this chat's projects folder. "
+            "Turn off to review file writes with command buttons.",
         )
         add_switch(
             "rag_query_expansion",

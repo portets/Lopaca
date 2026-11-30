@@ -203,6 +203,43 @@ _INLINE = re.compile(
     re.DOTALL,
 )
 
+_PROSE_WRAPPER = re.compile(
+    r"""^ {0,3}<(/?)([a-zA-Z][a-zA-Z0-9_-]*)(?:[ \t]+(?:[^<>"'\r\n]|"[^"\r\n]*"|'[^'\r\n]*')+)?"""
+    r">[ \t]*(?:\r?\n|$)",
+    re.MULTILINE,
+)
+
+
+def strip_prose_wrappers(text):
+    """Hide matched standalone assistant wrappers without rendering raw HTML."""
+    tags = list(_PROSE_WRAPPER.finditer(text))
+    if not tags:
+        return text
+    protected = [match.span() for match in CODE_BLOCK_PATTERN.finditer(text)]
+    if "`" in text:
+        protected.extend(match.span() for match in _INLINE.finditer(text) if match[3])
+    opened, hidden = [], []
+    for match in tags:
+        closing, name = match[1], match[2].lower()
+        if (
+            name in {"note", "reference", "sub", "sup", "ins"}
+            or match[0].rstrip().endswith("/>")
+            or any(start <= match.start() < end for start, end in protected)
+        ):
+            continue
+        if not closing:
+            opened.append((name, match.span()))
+        elif opened and opened[-1][0] == name:
+            hidden.extend((opened.pop()[1], match.span()))
+    if not hidden:
+        return text
+    pieces, previous = [], 0
+    for start, end in sorted(hidden):
+        pieces.append(text[previous:start])
+        previous = end
+    pieces.append(text[previous:])
+    return "".join(pieces)
+
 
 _MATH_SYMBOLS = {
     "alpha": "α",  # noqa: RUF001 - intentional Greek math symbol
@@ -913,7 +950,10 @@ class _WrappedBoxLayout(Gtk.BoxLayout):
 class MarkdownText(Gtk.Box):
     """Share prose/table rendering between stored messages and the streaming tail."""
 
-    def __init__(self, text="", *, streaming=False, images=None, image_alignment=Gtk.Align.START):
+    def __init__(
+        self, text="", *, streaming=False, images=None, image_alignment=Gtk.Align.START,
+        hide_wrappers=False,
+    ):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.add_css_class("markdown-text")
         self._wrap_width = 680
@@ -922,6 +962,7 @@ class MarkdownText(Gtk.Box):
         self.streaming = streaming
         self.images = images
         self.image_alignment = image_alignment
+        self.hide_wrappers = hide_wrappers
         self.blocks = []
         self._source_text = None
         self.set_text(text)
@@ -998,6 +1039,8 @@ class MarkdownText(Gtk.Box):
             return
         self._source_text = text
         self.anchors = {}
+        if self.hide_wrappers:
+            text = strip_prose_wrappers(text)
         text = model_references(text)
         # Treat the model's nonstandard note wrapper as a Markdown blockquote.
         text = re.sub(
@@ -1247,9 +1290,13 @@ def append_code_block(parent, text, language=""):
     return frame, label
 
 
-def append_markdown(parent, text, command_extractor=None, command_handler=None, *, images=None):
+def append_markdown(
+    parent, text, command_extractor=None, command_handler=None, *, images=None, hide_wrappers=False
+):
     """Append safe Markdown, tables, and fenced code or command blocks."""
 
+    if hide_wrappers:
+        text = strip_prose_wrappers(text)
     text, notes = markdown_footnotes(text)
     last = 0
     for match in CODE_BLOCK_PATTERN.finditer(text):

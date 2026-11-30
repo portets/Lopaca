@@ -174,6 +174,16 @@ FILE_TOOLS = [
         ["path"],
     ),
     _tool(
+        "list_file_backups",
+        "List available backups for an original projects/ path, newest first. Each entry "
+        "has a saved time and a path you can open with read_file or review_file. To restore "
+        "the version before a specific change, inspect backups from newest to oldest and use "
+        "the newest one you can verify predates that change. Compare adjacent revisions if "
+        "needed. Ask for clarification if the change cannot be identified. Backups are read-only.",
+        {"path": {"type": "string"}},
+        ["path"],
+    ),
+    _tool(
         "search_files",
         "Search filenames and text in this chat's documents/ and projects/ and enabled "
         "knowledge packs. Search all sources unless the request or a known path identifies "
@@ -195,13 +205,43 @@ CREATE_FILE_TOOL = _tool(
     "files, edits, and runnable programs, even when the user does not specify a filename. "
     "Provide the entire file content. A path may start with "
     "projects/ or be relative to it. If it already exists, choose another name or explicitly "
-    "set replace=true to replace it and keep a backup. This tool cannot execute files.",
+    "set replace=true. A pre-existing file is backed up once per response. "
+    "This tool cannot execute files.",
     {
         "path": {"type": "string"},
         "contents": {"type": "string"},
         "replace": {"type": "boolean"},
     },
     ["path", "contents"],
+)
+
+EDIT_FILE_TOOL = _tool(
+    "edit_file",
+    "Edit a UTF-8 text file in this chat's projects/ folder. Pass old_text and new_text "
+    "for one replacement, or an edits array for a batch. Each old_text must match exactly "
+    "once in the original file. A batch is saved only if all matches are unique and do "
+    "not overlap. Include surrounding text if a match is ambiguous. "
+    "To insert text, include the anchor in both strings. To delete text, use empty new_text. "
+    "The original is backed up once per response. This tool cannot execute files.",
+    {
+        "path": {"type": "string"},
+        "old_text": {"type": "string"},
+        "new_text": {"type": "string"},
+        "edits": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                },
+                "required": ["old_text", "new_text"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    ["path"],
 )
 
 # Lopaca supplies the image bytes as a multimodal tool result.
@@ -277,6 +317,49 @@ def _staged_file(directory, write):
 
 
 _PROJECT_WRITE_LOCK = Lock()
+_PROJECT_BACKUP_LIMIT = 8
+
+
+def _replace_text_matches(text, edits):
+    crlf = "\r\n" in text and "\n" not in text.replace("\r\n", "")
+    replacements = []
+    for index, edit in enumerate(edits, 1):
+        if not isinstance(edit, dict) or edit.keys() != {"old_text", "new_text"}:
+            raise ValueError(f"Edit {index} requires old_text and new_text.")
+        old_text, new_text = edit["old_text"], edit["new_text"]
+        if not isinstance(old_text, str) or not isinstance(new_text, str):
+            raise ValueError(f"Edit {index}: old_text and new_text must be strings.")
+        if not old_text or "\0" in old_text or "\0" in new_text:
+            raise ValueError(f"Edit {index}: use non-empty old_text and text without null bytes.")
+        if crlf:
+            old_text = old_text.replace("\r\n", "\n").replace("\n", "\r\n")
+            new_text = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+        start = text.find(old_text)
+        if start == -1:
+            raise ValueError(f"Edit {index}: old_text was not found. Read the file and retry.")
+        if text.find(old_text, start + 1) != -1:
+            raise ValueError(f"Edit {index}: old_text is ambiguous. Include more surrounding text.")
+        replacements.append((start, start + len(old_text), new_text))
+
+    pieces = []
+    end = 0
+    for start, stop, replacement in sorted(replacements):
+        if start < end:
+            raise ValueError("Edits overlap. Combine overlapping replacements into one edit.")
+        pieces.extend((text[end:start], replacement))
+        end = stop
+    pieces.append(text[end:])
+    return "".join(pieces)
+
+
+@contextmanager
+def _open_regular_file(directory, name):
+    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(source, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Only regular files are supported.")
+        yield stream, info
 
 
 class DocumentFiles:
@@ -288,13 +371,11 @@ class DocumentFiles:
     @contextmanager
     def _open_file(self, name):
         path = _relative_file(name)
-        with _open_directory(self.root, path.parts[:-1]) as fd:
-            source = os.open(path.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-            with os.fdopen(source, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("Only regular files are supported.")
-                yield stream, info.st_size
+        with (
+            _open_directory(self.root, path.parts[:-1]) as fd,
+            _open_regular_file(fd, path.name) as (stream, info),
+        ):
+            yield stream, info.st_size
 
     def text(self, name):
         suffix = document_suffix(PurePosixPath(name))
@@ -418,6 +499,8 @@ class ChatFiles:
 
     def __init__(self, chat_folder):
         self.chat_folder = Path(chat_folder)
+        # One ChatFiles instance serves all tool calls in a response.
+        self._written_projects = set()
         self.roots = {
             name: DocumentFiles(self.chat_folder / name) for name in ("projects", "documents")
         }
@@ -443,9 +526,7 @@ class ChatFiles:
     def create_file(self, path, contents, replace=False):
         if not isinstance(path, str) or not isinstance(contents, str) or type(replace) is not bool:
             raise ValueError("Use text for path and contents, and a boolean for replace.")
-        relative = _relative_file(path.removeprefix("projects/"))
-        if relative.parts[0] == "backups":
-            raise ValueError("projects/backups is reserved for file revisions.")
+        relative = self._project_path(path)
         data = contents.encode("utf-8")
         if b"\0" in data:
             raise ValueError("File contents must be text without null bytes.")
@@ -465,32 +546,94 @@ class ChatFiles:
                         **result,
                         "error": "This path exists. Choose another name or use replace=true.",
                     }
-                result["backup"] = self._replace_project_file(relative, fd, staged)
+                with _open_regular_file(fd, relative.name) as (previous, info):
+                    self._replace_project_file(result, relative, fd, staged, previous, info)
+            self._written_projects.add(relative)
         return {**result, "status": "saved"}
 
-    def _replace_project_file(self, relative, fd, staged):
-        name = relative.name
-        # Use a separate revision directory even for identical names in different subfolders.
+    @staticmethod
+    def _project_path(path):
+        relative = _relative_file(path.removeprefix("projects/"))
+        if relative.parts[0] == "backups":
+            raise ValueError("projects/backups is read-only. Use the original project file path.")
+        return relative
+
+    @staticmethod
+    def _project_backup_folder(relative):
+        # Keep versions separate even for identical filenames in different subfolders.
         key = hashlib.sha256(str(relative).encode()).hexdigest()[:16]
-        backup = f"{name[:40]}-{key}"
-        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        with os.fdopen(source, "rb") as previous:
-            if not stat.S_ISREG(os.fstat(previous.fileno()).st_mode):
-                raise ValueError("Only regular project files can be replaced.")
-            with (
-                _open_directory(
-                    self.chat_folder, ("projects", "backups", backup), create=True
-                ) as revisions,
-                _staged_file(revisions, lambda stream: shutil.copyfileobj(previous, stream)) as old,
-            ):
-                for version in (3, 2, 1):
-                    with suppress(FileNotFoundError):
-                        os.replace(
-                            str(version), str(version + 1),
-                            src_dir_fd=revisions, dst_dir_fd=revisions,
-                        )
-                os.replace(old, "1", src_dir_fd=revisions, dst_dir_fd=revisions)
-                os.replace(staged, name, src_dir_fd=fd, dst_dir_fd=fd)
+        return f"{relative.name[:40]}-{key}"
+
+    def list_file_backups(self, path):
+        if not isinstance(path, str):
+            raise ValueError("Use the original project file path.")
+        relative = self._project_path(path)
+        backup = self._project_backup_folder(relative)
+        versions = []
+        with (
+            _PROJECT_WRITE_LOCK,
+            suppress(FileNotFoundError),
+            _open_directory(self.chat_folder, ("projects", "backups", backup)) as revisions,
+        ):
+            for version in range(1, _PROJECT_BACKUP_LIMIT + 1):
+                with suppress(FileNotFoundError):
+                    info = os.stat(str(version), dir_fd=revisions, follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode):
+                        saved_at = datetime.fromtimestamp(info.st_mtime).astimezone()
+                        versions.append({
+                            "version": version,
+                            "path": f"projects/backups/{backup}/{version}",
+                            "saved_at": saved_at.isoformat(timespec="seconds"),
+                        })
+        return {"path": f"projects/{relative}", "backups": versions}
+
+    def edit_file(self, path, old_text=None, new_text=None, *, edits=None):
+        if not isinstance(path, str):
+            raise ValueError("Use a string for path.")
+        if edits is None:
+            edits = [{"old_text": old_text, "new_text": new_text}]
+        elif not (isinstance(edits, list) and edits and old_text is None and new_text is None):
+            raise ValueError("Use a non-empty edits array or one old_text/new_text pair.")
+        relative = self._project_path(path)
+        result = {"path": f"projects/{relative}"}
+        with (
+            _PROJECT_WRITE_LOCK,
+            _open_directory(self.chat_folder, ("projects", *relative.parts[:-1])) as fd,
+            _open_regular_file(fd, relative.name) as (previous, info),
+        ):
+            text = previous.read().decode("utf-8")
+            if "\0" in text:
+                raise ValueError("Only UTF-8 text files can be edited.")
+            updated = _replace_text_matches(text, edits)
+            if updated == text:
+                return {**result, "status": "unchanged"}
+            previous.seek(0)
+            with _staged_file(fd, lambda stream: stream.write(updated.encode("utf-8"))) as staged:
+                self._replace_project_file(result, relative, fd, staged, previous, info)
+        return {**result, "status": "saved"}
+
+    def _replace_project_file(self, result, relative, fd, staged, previous, info):
+        os.chmod(staged, info.st_mode & 0o777, dir_fd=fd)
+        if relative not in self._written_projects:
+            result["backup"] = self._save_project_backup(relative, previous)
+            self._written_projects.add(relative)
+        os.replace(staged, relative.name, src_dir_fd=fd, dst_dir_fd=fd)
+
+    def _save_project_backup(self, relative, previous):
+        backup = self._project_backup_folder(relative)
+        with (
+            _open_directory(
+                self.chat_folder, ("projects", "backups", backup), create=True
+            ) as revisions,
+            _staged_file(revisions, lambda stream: shutil.copyfileobj(previous, stream)) as old,
+        ):
+            for version in range(_PROJECT_BACKUP_LIMIT - 1, 0, -1):
+                with suppress(FileNotFoundError):
+                    os.replace(
+                        str(version), str(version + 1),
+                        src_dir_fd=revisions, dst_dir_fd=revisions,
+                    )
+            os.replace(old, "1", src_dir_fd=revisions, dst_dir_fd=revisions)
         return f"projects/backups/{backup}/1"
 
     def read_file(self, path, start_line=1, line_count=100):
@@ -599,10 +742,11 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False):
         handlers.update(
             read_file=files.read_file,
             review_file=files.review_file,
+            list_file_backups=files.list_file_backups,
             search_files=files.search_files,
         )
         if allow_project_writes:
-            handlers["create_file"] = files.create_file
+            handlers.update(create_file=files.create_file, edit_file=files.edit_file)
     try:
         if name not in handlers:
             raise ValueError(f"Unknown or unavailable tool: {name}.")
@@ -618,7 +762,11 @@ CODING_INSTRUCTION = (
     "\nFor useful terminal commands, explain their purpose and put each complete command "
     "in its own fenced bash block. Keep multiline commands and heredocs together. Lopaca "
     "executes commands only after approval. Prefer non-destructive commands and wait for "
-    "results before claiming execution. Use get_osinfo if platform details matter. "
+    "results before claiming execution. After creating or fixing a project, include a fresh "
+    "run or verification command in this reply when the user needs it to try the result, "
+    "even if the same command appeared earlier. After fixing a reported command failure, "
+    "provide the updated command or repeat the original if it should now work. "
+    "Use get_osinfo if platform details matter. "
     "Commands start in this chat's projects/ "
     "folder: run python3 example.py directly. For file tools use projects/example.py. "
     "Use review_file for a whole-file review and read_file for specific lines."
@@ -626,11 +774,17 @@ CODING_INSTRUCTION = (
 
 PROJECT_WRITE_INSTRUCTION = (
     "\nWhen asked to make a runnable program, script, or file, save it now with create_file. "
+    "Before the first file-write tool call, tell the user in one visible sentence what "
+    "you are about to save or change, such as \"I'll save the story as short-story.md.\" "
     "Choose a sensible filename if the user leaves it open. The request already authorizes "
-    "this project write; do not end with a code block or an offer to save it later. For "
-    "requested edits, read the existing file as needed and pass the full updated text with "
-    "replace=true. If the user only asks for an explanation or an illustrative snippet, "
-    "answer in chat. Put any run command in a separate approval block after saving."
+    "this project write. For "
+    "requested edits, read the file as needed and use edit_file for targeted changes. "
+    "Use create_file with replace=true for a full rewrite or to restore a verified backup. "
+    "After saving, confirm the path and briefly summarize the result. Show the file contents "
+    "in chat only if the user asks to see them. Use ordinary Markdown in your reply "
+    "without custom XML tags. "
+    "If the user only asks for an explanation or an illustrative snippet, "
+    "answer in chat."
 )
 
 LEGACY_FILE_WRITE_INSTRUCTION = (
@@ -639,7 +793,7 @@ LEGACY_FILE_WRITE_INSTRUCTION = (
     "Put the complete contents in a standalone fenced bash block. "
     "Use this form: cat > 'example.py' <<'EOF', then the file contents on the following lines, "
     "then EOF alone on its own line. The path is relative to this chat's projects/ folder. "
-    "Put any run command in a second fenced bash block after the file-write block. "
+    "Put any run or verification command after the file-write block. "
     "Do not ask whether to provide the button or tell the user to copy and paste the code. "
     "For an explanation or illustrative snippet, answer in chat."
 )
