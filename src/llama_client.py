@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import closing, suppress
+from http.client import HTTPException
 from itertools import accumulate
 from pathlib import Path
 
@@ -436,15 +437,42 @@ class LlamaClient:
         finally:
             self.active_response = None
 
+    def _request_size(self, body):
+        messages = body["messages"]
+        images = sum(len(message.get("image_parts", ())) for message in messages)
+        text_body = {**body, "messages": [_text_message(message) for message in messages]}
+        # The text tokenizer cannot measure image tokens.
+        return self._token_count(self._context_prompt(text_body)) + 1024 * images
+
+    def _input_ceiling(self, capacity):
+        reserve = min(8192, max(512, capacity // 4))
+        if self.settings.max_tokens is not None:
+            reserve = min(reserve, self.settings.max_tokens)
+        return capacity - reserve - 64
+
+    def _check_file_reviews(self, body, reviews):
+        capacity = self.context_capacity
+        error = "Could not verify that a full-file review fits in the model context."
+        if capacity:
+            try:
+                if self._request_size(body) <= self._input_ceiling(capacity):
+                    return
+                error = "The requested full-file review cannot fit in the remaining model context."
+            except (OSError, ValueError, KeyError, HTTPException):
+                pass
+        for message, path in reviews:
+            message["content"] = json.dumps({
+                "path": path,
+                "error": error,
+                "hint": "Use read_file with line ranges or search_files for relevant sections.",
+            })
+
     def _fit_context(self, body, stopped):
         """Roll complete old exchanges in batches; never trim the current task/tool chain."""
         capacity = self.context_capacity
         if not capacity:
             return
-        reserve = min(8192, max(512, capacity // 4))
-        if self.settings.max_tokens is not None:
-            reserve = min(reserve, self.settings.max_tokens)
-        ceiling = capacity - reserve - 64
+        ceiling = self._input_ceiling(capacity)
         target = min(ceiling, int(capacity * 0.6))
         if self._context_expanding:
             ceiling = target = max(128, capacity - self._context_headroom(capacity))
@@ -453,10 +481,7 @@ class LlamaClient:
         def count():
             if stopped():
                 raise InterruptedError("Context preparation cancelled")
-            images = sum(len(message.get("image_parts", ())) for message in messages)
-            text_body = {**body, "messages": [_text_message(message) for message in messages]}
-            # /tokenize measures text only. Leave headroom for each image on a retry.
-            return self._token_count(self._context_prompt(text_body)) + 1024 * images
+            return self._request_size(body)
 
         size = count()
         if size <= ceiling:
@@ -724,6 +749,7 @@ class LlamaClient:
             answer, reasoning = "", ""
             continuations = 0
             turn = 0
+            reviews = []
             while turn <= self.settings.max_tool_rounds:
                 if stopped():
                     return answer, reasoning, None
@@ -743,7 +769,9 @@ class LlamaClient:
                     turn == self.settings.max_tool_rounds,
                     tools,
                     seed,
+                    reviews=reviews,
                 )
+                reviews.clear()
                 part, malformed = _tool_call_text(part)
                 answer += part
                 reasoning += ("\n\n" if reasoning and thought else "") + thought
@@ -850,7 +878,10 @@ class LlamaClient:
                             output = json.dumps({"error": f"Could not read memories: {exc}"})
                     else:
                         output = handle_tool_call(call, files)
-                    history.append({**tool_message, "content": output})
+                    tool_message["content"] = output
+                    history.append(tool_message)
+                    if name == "review_file" and (path := json.loads(output).get("path")):
+                        reviews.append((tool_message, path))
                 answer = memory_review(answer)[0].rstrip()
                 if answer:
                     answer += "\n\n"
@@ -871,6 +902,8 @@ class LlamaClient:
         final_turn,
         tools=None,
         seed=None,
+        *,
+        reviews=(),
     ):
         thinking = thinking or {}
         if final_turn:
@@ -927,6 +960,10 @@ class LlamaClient:
         if self.settings.max_tokens is not None:
             body["max_tokens"] = self.settings.max_tokens
         self._context_exhausted = self._context_rejected = False
+        if reviews and not stopped():
+            self._check_file_reviews(body, reviews)
+        if stopped():
+            return "", "", None, []
         # Normal turns keep every active message and make no sizing requests.
         # Only a server-reported context failure authorizes rolling the window.
         if self._context_retry:

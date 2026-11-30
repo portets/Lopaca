@@ -155,6 +155,16 @@ FILE_TOOLS = [
         ["path"],
     ),
     _tool(
+        "review_file",
+        "Read an entire file as text in one call for a whole-file review or to understand "
+        "how distant sections fit together. Use a path in this chat's documents/ or "
+        "projects/ (the default for unprefixed paths). Formatted documents return extracted "
+        "text. If the file does not fit in the remaining context, use read_file or "
+        "search_files to inspect sections. Read-only.",
+        {"path": {"type": "string"}},
+        ["path"],
+    ),
+    _tool(
         "search_files",
         "Search filenames and text in this chat's documents/ and projects/ and enabled "
         "knowledge packs. Search all sources unless the request or a known path identifies "
@@ -231,7 +241,7 @@ class DocumentFiles:
         finally:
             os.close(fd)
 
-    def _text(self, name):
+    def text(self, name):
         suffix = document_suffix(PurePosixPath(name))
         limit = archive_size_limit(suffix) if suffix in ARCHIVE_SUFFIXES else 2 * 1024 * 1024
         if suffix == ".pdf":
@@ -272,7 +282,7 @@ class DocumentFiles:
             return mime, read_image(stream, mime)
 
     def read_file(self, path, start_line=1, line_count=100):
-        return _line_excerpt(path, self._text(path).splitlines(), start_line, line_count)
+        return _line_excerpt(path, self.text(path).splitlines(), start_line, line_count)
 
     def search_files(self, query="", pattern="**/*", case_sensitive=False, *, _deadline=None):
         if (
@@ -321,7 +331,7 @@ class DocumentFiles:
                             matches.append({"path": relative, "kind": "image"})
                     continue
                 try:
-                    text = self._text(relative)
+                    text = self.text(relative)
                 except (OSError, ValueError):
                     continue
                 size += len(text)
@@ -365,9 +375,18 @@ class ChatFiles:
             (mime, data) if mime in NATIVE_IMAGE_MIMES else ("image/png", image_to_png(mime, data))
         )
 
-    def read_file(self, path, start_line=1, line_count=100):
+    def _local_path(self, path):
         if not isinstance(path, str):
             raise ValueError("Use a projects/... or documents/... path.")
+        root, separator, relative = path.partition("/")
+        return (root, relative) if root in self.roots and separator else ("projects", path)
+
+    def review_file(self, path):
+        root, relative = self._local_path(path)
+        return {"path": f"{root}/{relative}", "text": self.roots[root].text(relative)}
+
+    def read_file(self, path, start_line=1, line_count=100):
+        root, relative = self._local_path(path)
         if path.startswith("history/"):
             import sqlite3
             from contextlib import closing
@@ -412,9 +431,6 @@ class ChatFiles:
             from knowledge import KnowledgeStore
 
             return KnowledgeStore().read_file(path, start_line, line_count)
-        root, separator, relative = path.partition("/")
-        if root not in self.roots or not separator:
-            root, relative = "projects", path
         result = self.roots[root].read_file(relative, start_line, line_count)
         result["path"] = f"{root}/{relative}"
         return result
@@ -472,14 +488,18 @@ def handle_tool_call(call, files=None):
     name = function["name"]
     handlers = {"get_osinfo": get_osinfo, "get_datetime": get_datetime}
     if files is not None:
-        handlers.update(read_file=files.read_file, search_files=files.search_files)
+        handlers.update(
+            read_file=files.read_file,
+            review_file=files.review_file,
+            search_files=files.search_files,
+        )
     try:
         if name not in handlers:
             raise ValueError(f"Unknown or unavailable tool: {name}.")
         arguments = json.loads(function["arguments"] or "{}")
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a JSON object.")
-        return json.dumps(handlers[name](**arguments))
+        return json.dumps(handlers[name](**arguments), ensure_ascii=name != "review_file")
     except (OSError, ValueError, TypeError) as exc:
         return json.dumps({"error": str(exc)})
 
@@ -490,7 +510,8 @@ CODING_INSTRUCTION = (
     "executes commands only after approval. Prefer non-destructive commands and wait for "
     "results before claiming execution. Give separate commands to create a program and run "
     "it. Use get_osinfo if platform details matter. Commands start in this chat's projects/ "
-    "folder: run python3 example.py directly. Use projects/example.py with read_file."
+    "folder: run python3 example.py directly. For file tools use projects/example.py. "
+    "Use review_file for a whole-file review and read_file for specific lines."
 )
 
 
