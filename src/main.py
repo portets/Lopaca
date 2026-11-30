@@ -235,6 +235,9 @@ class ChatController:
             on_disk_error=lambda error: self.view.dispatch(
                 self.view._show_alert, "Disk space error", error
             ),
+            on_loading=lambda model, percent: self.view.dispatch(
+                self.view.update_model_loading, model, percent
+            ),
         )
 
     def attach(self, view):

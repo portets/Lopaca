@@ -1345,7 +1345,7 @@ class KnowledgeLibrary:
                 )
                 return rows, semantic
 
-            with ThreadPoolExecutor(max_workers=min(4, len(stores))) as pool:
+            with ThreadPoolExecutor(max_workers=min(2, len(stores))) as pool:
                 fetched = list(pool.map(retrieve, stores))
             results, semantic_results = zip(*fetched, strict=True)
             scores, rows, titles = {}, {}, {}
@@ -1525,7 +1525,7 @@ class KnowledgeLibrary:
     def search_files(self, query, pattern="knowledge/**", case_sensitive=False):
         with self.lock:
             stores = self._active()
-            with ThreadPoolExecutor(max_workers=max(1, min(4, len(stores)))) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, min(2, len(stores)))) as pool:
                 results = list(
                     pool.map(lambda s: s.search_files(query, pattern, case_sensitive), stores)
                 )

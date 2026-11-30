@@ -36,48 +36,48 @@ from web import (
     matches_download,
 )
 
-_RELEASE = "b12359"
+_RELEASE = "b12855"
 _RELEASE_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{_RELEASE}/"
 # Sizes and SHA-256 digests from the upstream release asset metadata.
 _ASSETS = {
-    ("x64", "cpu"): (23311084, "0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e"),
+    ("x64", "cpu"): (23598477, "597cf9741864b0290ec966aa79787b31581f157e12b6d0bf38c39272ff1dd900"),
     ("arm64", "cpu"): (
-        18949862,
-        "dc7aa17a67884619b7223870aca9fd6addbc01717713b04a714add1c31137359",
+        19139117,
+        "ea176e8102943465161a3550230165873ab4b5c61cc756f754eabecd22245f20",
     ),
     ("x64", "vulkan"): (
-        36153377,
-        "19b60f00395a3f4954e46a5037695bc1d843404fc9d3124f82a612ecd8fbe9f0",
+        37410407,
+        "84086c3dd5695268ab633adbdcea3c93b46b13b0b7194c9d74631f6d911a270e",
     ),
     ("arm64", "vulkan"): (
-        29435221,
-        "3f8ae812a58ac92e5a596ca9fbc988f52854d147c5a7fe1264dddc90c1d085b4",
+        30287141,
+        "9599aa8a4c4cc0e37527899bef78a56fb41a0f3f80e5c5e4c42232e6ea75c67a",
     ),
     ("x64", "cuda-13.5"): (
-        178419847,
-        "9440f417615bed0e191acef03bff0249117d2be74335358265a6d28475a9baf0",
+        231522944,
+        "caa247c0d4f20a3381321d0648b7dba094961b97cd3f6071dcf18c8cd82917e1",
     ),
     ("arm64", "cuda-13.5"): (
-        173529798,
-        "e12fd3ca9a599349cac5ec767825e17f8cab9dc2dab8d8e5b85d50ce21ef6d7d",
+        226498068,
+        "68b998465902a05f80a064e54340955355c014ed9e7561b0beb97c975d07f177",
     ),
     ("x64", "cuda-12.8"): (
-        199223370,
-        "50c937bec5bbd9f74c99138034f7403283ee21f1943f2429d7b1e4c079eafc11",
+        227432486,
+        "dbfbbfd4e69eafcb15596dd0915cf63d77186fab8893bf3faa166749c08d152c",
     ),
 }
 _CUDA_RUNTIMES = {
     ("x64", "cuda-13.5"): (
-        444078822,
-        "976a9146bb8a487a6ea701224d7fb14b05e494ab3c8f5c1799ffc4e5805d640c",
+        444080237,
+        "e0221894a576193b59fe7289973443d8ccec1fa376909f54c8842fd6c5125e00",
     ),
     ("arm64", "cuda-13.5"): (
-        559874231,
-        "998f62318999710d398dad40821d1d037731f360791e41628d9dfcde207909d1",
+        559873939,
+        "7d4a4d265b0bbedf3d3ba44989a4c75bb5b926edf9efa6e2328b22a6d8242490",
     ),
     ("x64", "cuda-12.8"): (
-        594371571,
-        "75a12d227f44a391608992329241765343bd143ee9445b90dc62e154ee726e5d",
+        594378483,
+        "40e2d82b2981814f24f58d910221a6dba8cd77da0e2a92a55b210a5d1f5a8340",
     ),
 }
 # Debian Bookworm security packages for OpenSSL 3.0.22 (3.0.22-1~deb12u2).
@@ -572,14 +572,33 @@ def cached_server_config(folder):
             executable = _server_path(folder / "server", arch, backend)
             if executable.is_file():
                 return {"executable": str(executable), "backend": backend, "version": _RELEASE}
+    # A new download pin can coexist with an older, still usable installation.
+    backend_order = tuple(BACKEND_LABELS)
+    builds = []
+    for executable in (folder / "server").glob("b*/llama-server"):
+        if (
+            (build := _managed_server_build(folder, executable))
+            and build[1] == arch
+            and executable.is_file()
+        ):
+            version, _, backend = build
+            builds.append((-backend_order.index(backend), int(version[1:]), executable, backend))
+    if builds:
+        _, version, executable, backend = max(builds)
+        return {"executable": str(executable), "backend": backend, "version": f"b{version}"}
+    return None
+
+
+def _managed_server_build(folder, path):
+    if path.name == "llama-server" and path.parent.parent == folder / "server":
+        match = re.fullmatch(r"(b[0-9]+)-([^-]+)-(.+)", path.parent.name)
+        if match and (match[2], match[3]) in _ASSETS:
+            return match.groups()
     return None
 
 
 def managed_server_file(folder, filename):
-    path = Path(filename or ".").expanduser()
-    return any(
-        path == _server_path(folder / "server", arch, backend) for arch, backend in _ASSETS
-    )
+    return _managed_server_build(folder, Path(filename or ".").expanduser()) is not None
 
 
 _GGUF_SCALARS = struct.Struct("<I")

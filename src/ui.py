@@ -1078,6 +1078,8 @@ class ChatWindow(Adw.ApplicationWindow):
         self._model_server_activity = ""
         self._model_setup_downloading = False
         self._model_download = {}
+        self._model_loading = (None, None)
+        self._model_loading_indicator = None
         self._model_switch_timer = None
         self._model_setup_dialog = self._model_remove_dialog = None
         self._welcome_pending = False
@@ -2737,6 +2739,7 @@ class ChatWindow(Adw.ApplicationWindow):
     def _app_settings_closed(self, dialog):
         dialog.remove_css_class("first-launch-model-tab")
         self._app_settings_dialog = None
+        self._model_loading_indicator = None
         self._update_setup_highlights()
 
     def _rename_chat(self, chat_id):
@@ -3082,7 +3085,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 self._model_download.pop("model", None)
             self._model_download.pop("server", None)
         self._model_setup_downloading = busy and text == DOWNLOADING_MODEL
-        self._model_server_activity = "Connecting to model" if busy else ""
+        self._model_server_activity = "Loading model" if busy else ""
         self._refresh_model_status()
         if hasattr(self, "_model_server_status"):
             self._model_server_status.set_label(text)
@@ -3095,6 +3098,18 @@ class ChatWindow(Adw.ApplicationWindow):
         else:
             self._model_download[stage] = server, percent
         self.refresh_model_configuration()
+
+    def update_model_loading(self, model, percent):
+        previous, _ = self._model_loading
+        self._model_loading = (model, percent)
+        if self._app_settings_dialog is None:
+            return
+        if model != previous:
+            self.refresh_model_configuration()
+        elif self._model_loading_indicator is not None:
+            self._update_download_indicator(
+                self._model_loading_indicator, "Loading", True, percent
+            )
 
     def _optional_features_group(self, dialog):
         group = Adw.PreferencesGroup()
@@ -3265,6 +3280,7 @@ class ChatWindow(Adw.ApplicationWindow):
             server_percent,
         )
         selected_config = settings.get("model_server", {}) if external else config
+        self._model_loading_indicator = None
         self._refresh_model_rows(selected_config, downloaded_server, external)
         self._refresh_custom_file_rows(settings, selected_config, external)
         self._refresh_model_parameter_defaults()
@@ -3370,6 +3386,14 @@ class ChatWindow(Adw.ApplicationWindow):
         spinner.set_visible(active)
         spinner.set_spinning(active)
 
+    def _show_model_loading(self, path, indicator):
+        model, percent = self._model_loading
+        if self._model_loading_indicator is None and model and path == Path(model).expanduser():
+            self._model_loading_indicator = indicator
+            self._update_download_indicator(indicator, "Loading", True, percent)
+            return True
+        return False
+
     def _refresh_model_rows(self, config, downloaded_server, external):
         profile = (downloaded_server or {}).get(
             "recommendation"
@@ -3421,10 +3445,11 @@ class ChatWindow(Adw.ApplicationWindow):
             switch.set_sensitive(installed and not setup_busy and not external)
             with switch.handler_block(handler):
                 switch.set_active(active)
-            self._update_download_indicator(
-                indicator, "Cancelling" if cancelling else "Downloading", in_progress,
-                percent if key == downloading and not cancelling else None,
-            )
+            if not self._show_model_loading(path, indicator):
+                self._update_download_indicator(
+                    indicator, "Cancelling" if cancelling else "Downloading", in_progress,
+                    percent if key == downloading and not cancelling else None,
+                )
         self._refresh_vision_rows(config, rule, external)
         self._refresh_embedding_row(folder)
 
@@ -3726,6 +3751,7 @@ class ChatWindow(Adw.ApplicationWindow):
         toggle = Gtk.Switch(valign=Gtk.Align.CENTER)
         toggle.add_css_class("knowledge-packs-switch")
         remove = self._list_remove_button("Remove custom entry")
+        indicator = add_operation_indicator(row, visible=False) if kind == "model" else None
 
         def toggled(button, _):
             active = button.get_active()
@@ -3751,7 +3777,7 @@ class ChatWindow(Adw.ApplicationWindow):
         remove.connect("clicked", remove_file)
         row.add_suffix(toggle)
         row.add_suffix(remove)
-        return row, toggle, toggle_handler, remove
+        return row, toggle, toggle_handler, remove, indicator
 
     def _refresh_custom_file_rows(self, settings, config, external):
         files = settings.get("custom_model_files", {})
@@ -3777,7 +3803,7 @@ class ChatWindow(Adw.ApplicationWindow):
                     row = rows[key][0] if key in rows else self._extra_model_rows[key][0]
                     group.add(row)
                 self._custom_file_order[kind] = order
-            for path, (row, toggle, handler, remove) in rows.items():
+            for path, (row, toggle, handler, remove, indicator) in rows.items():
                 selected = config.get(kind) == path
                 if kind == "model" and self.controller.model_switch_target is not None:
                     selected = self.controller.model_switch_target == path
@@ -3793,6 +3819,8 @@ class ChatWindow(Adw.ApplicationWindow):
                     and (kind != "mmproj" or bool(config.get("model")))
                 )
                 remove.set_sensitive(not busy and (not external or not selected))
+                if indicator and not self._show_model_loading(Path(path).expanduser(), indicator):
+                    self._update_download_indicator(indicator, "Loading", False, None)
 
     def _confirm_model_delete(self, key):
         asset = MODEL_DOWNLOADS[key]

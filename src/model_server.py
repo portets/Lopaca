@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from contextlib import suppress
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -179,10 +180,11 @@ def _configured_gpu_offload(config, args):
 class ModelServer:
     """One asynchronous connection attempt, with bounded diagnostics and owned cleanup."""
 
-    def __init__(self, server_url, on_state, on_error, *, on_disk_error=None):
+    def __init__(self, server_url, on_state, on_error, *, on_disk_error=None, on_loading=None):
         self.url = server_url.rstrip("/").removesuffix("/v1")
         self.on_state, self.on_error = on_state, on_error
         self.on_disk_error = on_disk_error or on_error
+        self.on_loading = on_loading
         self.process = None
         self.busy = False
         self.status = ""
@@ -424,6 +426,12 @@ class ModelServer:
             self._configured_gpu = _configured_gpu_offload(config, args)
         reader = threading.Thread(target=self._read_output, args=(process,), daemon=True)
         reader.start()
+        loading_done = threading.Event()
+        if self.on_loading:
+            self.on_loading(config["model"], None)
+            threading.Thread(
+                target=self._track_loading, args=(config["model"], loading_done), daemon=True,
+            ).start()
         try:
             if not self._wait_for_health(process):
                 return False
@@ -433,8 +441,56 @@ class ModelServer:
             reader.join(timeout=1)
             self.process = None
             raise
+        finally:
+            if self.on_loading:
+                with self._lock:
+                    loading_done.set()
+                    self.on_loading(None, None)
         threading.Thread(target=self._watch_exit, args=(process, reader), daemon=True).start()
         return True
+
+    def _track_loading(self, model, done):
+        """Watch load events while the normal health check determines readiness."""
+        percent = -1
+        while not self._closed.is_set() and not done.is_set():
+            try:
+                with urllib.request.urlopen(self.url + "/models/sse", timeout=2) as response:
+                    if response.headers.get_content_type() != "text/event-stream":
+                        return
+                    for line in response:
+                        if done.is_set() or self._closed.is_set():
+                            return
+                        if not line.startswith(b"data:"):
+                            continue
+                        event = json.loads(line[5:])
+                        if event.get("event") not in ("status_change", "model_status"):
+                            continue
+                        data = event["data"]
+                        if data["status"] in {"loaded", "unloaded"}:
+                            return
+                        if data["status"] != "loading" or not (progress := data.get("progress")):
+                            continue
+                        stages, value = progress["stages"], progress["value"]
+                        if not 0 <= value <= 1:
+                            continue
+                        stage = stages.index(progress["current"])
+                        current = min(99, int(100 * (stage + value) / len(stages)))
+                        if current > percent:
+                            with self._lock:
+                                if done.is_set() or self._closed.is_set():
+                                    return
+                                self.on_loading(model, current)
+                            percent = current
+                    return
+            except urllib.error.HTTPError as exc:
+                if exc.code != 503:
+                    return
+            except (OSError, HTTPException):
+                pass
+            except (ValueError, KeyError, TypeError, AttributeError):
+                # Progress is optional, including on servers with a different event schema.
+                return
+            done.wait(0.15)
 
     def _backend_failed(self, backend, error):
         if backend == "cpu":
