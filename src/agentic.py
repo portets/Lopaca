@@ -1,6 +1,7 @@
 """Read-only runtime information and approval-gated command helpers."""
 
 import ast
+import hashlib
 import io
 import json
 import locale
@@ -10,8 +11,11 @@ import re
 import selectors
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
+import sys
+import termios
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -19,6 +23,8 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from threading import Lock
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from images import (
@@ -38,7 +44,10 @@ from rag import (
     read_document_stream,
 )
 
-_COMMAND_BLOCK_PATTERN = re.compile(r"```(?:bash|sh|shell)\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
+_COMMAND_BLOCK_PATTERN = re.compile(
+    r"^ {0,3}(`{3,}|~{3,})[ \t]*(?:bash|sh|shell)[ \t]*\n(.*?)^ {0,3}\1[ \t]*(?=\n|$)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
 
 
 def _tool(name, description, properties=None, required=()):
@@ -180,6 +189,20 @@ FILE_TOOLS = [
     ),
 ]
 
+CREATE_FILE_TOOL = _tool(
+    "create_file",
+    "Save a UTF-8 text file under this chat's projects/ folder when the user asks you "
+    "to create or edit a file. Provide the entire file content. A path may start with "
+    "projects/ or be relative to it. If it already exists, choose another name or explicitly "
+    "set replace=true to replace it and keep a backup. This tool cannot execute files.",
+    {
+        "path": {"type": "string"},
+        "contents": {"type": "string"},
+        "replace": {"type": "boolean"},
+    },
+    ["path", "contents"],
+)
+
 # Lopaca supplies the image bytes as a multimodal tool result.
 VIEW_IMAGE_TOOL = _tool(
     "view_image",
@@ -215,6 +238,46 @@ def _line_excerpt(path, lines, start_line, line_count):
     return numbered_excerpt(path, lines, start_line, line_count)
 
 
+def _relative_file(name):
+    path = PurePosixPath(name)
+    if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise ValueError("Use a relative path inside the selected folder without '..'.")
+    return path
+
+
+@contextmanager
+def _open_directory(root, parts, *, create=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        for part in parts:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=fd)
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _staged_file(directory, write):
+    name = f".lopaca-{uuid4().hex}.tmp"
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            write(stream)
+        yield name
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=directory)
+
+
+_PROJECT_WRITE_LOCK = Lock()
+
+
 class DocumentFiles:
     """Bounded, read-only text access beneath one allowed folder (Linux)."""
 
@@ -223,23 +286,14 @@ class DocumentFiles:
 
     @contextmanager
     def _open_file(self, name):
-        path = PurePosixPath(name)
-        if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in name:
-            raise ValueError("Use a relative path inside the selected folder without '..'.")
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            for part in path.parts[:-1]:
-                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                os.close(fd)
-                fd = next_fd
+        path = _relative_file(name)
+        with _open_directory(self.root, path.parts[:-1]) as fd:
             source = os.open(path.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
             with os.fdopen(source, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Only regular files are supported.")
                 yield stream, info.st_size
-        finally:
-            os.close(fd)
 
     def text(self, name):
         suffix = document_suffix(PurePosixPath(name))
@@ -385,6 +439,59 @@ class ChatFiles:
         root, relative = self._local_path(path)
         return {"path": f"{root}/{relative}", "text": self.roots[root].text(relative)}
 
+    def create_file(self, path, contents, replace=False):
+        if not isinstance(path, str) or not isinstance(contents, str) or type(replace) is not bool:
+            raise ValueError("Use text for path and contents, and a boolean for replace.")
+        relative = _relative_file(path.removeprefix("projects/"))
+        if relative.parts[0] == "backups":
+            raise ValueError("projects/backups is reserved for file revisions.")
+        data = contents.encode("utf-8")
+        if b"\0" in data:
+            raise ValueError("File contents must be text without null bytes.")
+        result = {"path": f"projects/{relative}"}
+        parent = ("projects", *relative.parts[:-1])
+        with (
+            _PROJECT_WRITE_LOCK,
+            _open_directory(self.chat_folder, parent, create=True) as fd,
+            _staged_file(fd, lambda stream: stream.write(data)) as staged,
+        ):
+            try:
+                # Publish without overwriting a file or following a link.
+                os.link(staged, relative.name, src_dir_fd=fd, dst_dir_fd=fd)
+            except FileExistsError:
+                if not replace:
+                    return {
+                        **result,
+                        "error": "This path exists. Choose another name or use replace=true.",
+                    }
+                result["backup"] = self._replace_project_file(relative, fd, staged)
+        return {**result, "status": "saved"}
+
+    def _replace_project_file(self, relative, fd, staged):
+        name = relative.name
+        # Use a separate revision directory even for identical names in different subfolders.
+        key = hashlib.sha256(str(relative).encode()).hexdigest()[:16]
+        backup = f"{name[:40]}-{key}"
+        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(source, "rb") as previous:
+            if not stat.S_ISREG(os.fstat(previous.fileno()).st_mode):
+                raise ValueError("Only regular project files can be replaced.")
+            with (
+                _open_directory(
+                    self.chat_folder, ("projects", "backups", backup), create=True
+                ) as revisions,
+                _staged_file(revisions, lambda stream: shutil.copyfileobj(previous, stream)) as old,
+            ):
+                for version in (3, 2, 1):
+                    with suppress(FileNotFoundError):
+                        os.replace(
+                            str(version), str(version + 1),
+                            src_dir_fd=revisions, dst_dir_fd=revisions,
+                        )
+                os.replace(old, "1", src_dir_fd=revisions, dst_dir_fd=revisions)
+                os.replace(staged, name, src_dir_fd=fd, dst_dir_fd=fd)
+        return f"projects/backups/{backup}/1"
+
     def read_file(self, path, start_line=1, line_count=100):
         root, relative = self._local_path(path)
         if path.startswith("history/"):
@@ -482,8 +589,8 @@ class ChatFiles:
         return result
 
 
-def handle_tool_call(call, files=None):
-    """Dispatch only explicitly listed read-only tools without command approval."""
+def handle_tool_call(call, files=None, *, allow_project_writes=False):
+    """Dispatch the enabled tools for the current request."""
     function = call["function"]
     name = function["name"]
     handlers = {"get_osinfo": get_osinfo, "get_datetime": get_datetime}
@@ -493,6 +600,8 @@ def handle_tool_call(call, files=None):
             review_file=files.review_file,
             search_files=files.search_files,
         )
+        if allow_project_writes:
+            handlers["create_file"] = files.create_file
     try:
         if name not in handlers:
             raise ValueError(f"Unknown or unavailable tool: {name}.")
@@ -508,10 +617,24 @@ CODING_INSTRUCTION = (
     "\nFor useful terminal commands, explain their purpose and put each complete command "
     "in its own fenced bash block. Keep multiline commands and heredocs together. Lopaca "
     "executes commands only after approval. Prefer non-destructive commands and wait for "
-    "results before claiming execution. Give separate commands to create a program and run "
-    "it. Use get_osinfo if platform details matter. Commands start in this chat's projects/ "
+    "results before claiming execution. Use get_osinfo if platform details matter. "
+    "Commands start in this chat's projects/ "
     "folder: run python3 example.py directly. For file tools use projects/example.py. "
     "Use review_file for a whole-file review and read_file for specific lines."
+)
+
+PROJECT_WRITE_INSTRUCTION = (
+    "\nUse create_file for requested file writes. Provide the full text and use replace only "
+    "when updating the intended existing file. Use separate approval commands for execution."
+)
+
+LEGACY_FILE_WRITE_INSTRUCTION = (
+    "\nWhen the user asks for a project file or a runnable program that needs a new file, "
+    "provide a file-write button by putting the full contents in a standalone fenced bash block. "
+    "Use this form: cat > 'example.py' <<'EOF', then the file contents on the following lines, "
+    "then EOF alone on its own line. The path is relative to this chat's projects/ folder. "
+    "Put any run command in a second fenced bash block after the file-write block. "
+    "Do not tell the user to copy and paste the code into a file."
 )
 
 
@@ -851,25 +974,37 @@ def extract_commands(text):
     return [
         command
         for match in _COMMAND_BLOCK_PATTERN.finditer(text)
-        if (command := match.group(1).strip())
+        if (command := match.group(2).strip())
     ]
 
 
 def parse_file_heredoc(command):
-    match = re.fullmatch(
-        r"\s*cat\s+>\s*(?P<path>[^\s]+)\s+<<\s*"
-        r"['\"]?(?P<tag>[A-Za-z_][A-Za-z0-9_]*)['\"]?\s*\n"
-        r"(?P<body>.*?)\n(?P=tag)\s*",
-        command,
-        re.DOTALL,
-    )
-    if not match:
+    header, newline, body = command.strip().partition("\n")
+    if not newline:
         return None
-    # Preserve the path's spelling in the preview and leave unknown ~users unresolved.
-    return (
-        os.path.expanduser(match.group("path")),  # noqa: PTH111
-        match.group("body") + "\n",
-    )
+    header = re.sub(r"^cd[ \t]+\.[ \t]*&&[ \t]*", "", header)
+    if not header.startswith(("cat ", "cat\t", "cat>", "cat<")) or "\\" in header:
+        return None
+    try:
+        lexer = shlex.shlex(header, posix=True, punctuation_chars="<>;&|")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    if len(tokens) != 5 or tokens[0] != "cat" or {tokens[1], tokens[3]} != {">", "<<"}:
+        return None
+    redirects = dict(zip(tokens[1::2], tokens[2::2], strict=True))
+    path, tag = redirects[">"], redirects["<<"]
+    if (
+        not path
+        or any(char in path for char in "$`<>;&|*?[]")
+        or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tag)
+    ):
+        return None
+    contents, newline, closing = body.rpartition("\n")
+    if closing != tag or tag in contents.split("\n"):
+        return None
+    return os.path.expanduser(path), contents + newline  # noqa: PTH111
 
 
 def command_needs_terminal(args, cwd=None):
@@ -925,23 +1060,40 @@ def prepare_command(command):
     return [os.path.expanduser(arg) for arg in args], None  # noqa: PTH111
 
 
-_TERMINAL_COMMAND = r"""
-result=$1
-shift
-printf '%s\n' "$$" > "$result.started" || exit 1
-trap 'exit 129' HUP
-trap 'printf "%s\n" "$?" > "$result"' EXIT
-"$@"
-status=$?
-printf '%s\n' "$status" > "$result"
-trap - EXIT
-if [ "$status" -ne 0 ]; then
-    printf '\nCommand failed with exit code %s. Press Enter to close.\n' "$status"
-    IFS= read -r ignored
-fi
-exit "$status"
-"""
-def _run_in_terminal(args, cwd):
+def _publish_terminal_state(path, text):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def _terminal_command(result, args, cwd):
+    # Ctrl+C goes to the foreground program. Keep the wrapper alive to report its exit.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    _publish_terminal_state(result.with_suffix(".started"), str(os.getpid()))
+    try:
+        diagnostics = _command_diagnostics(
+            args, cwd, terminal=True,
+            on_error=lambda: result.with_suffix(".error").touch(),
+            stopped=result.with_suffix(".stop").exists,
+        )
+    except OSError as exc:
+        diagnostics = str(exc)
+        print(diagnostics, file=sys.stderr, flush=True)
+    _publish_terminal_state(result, json.dumps(diagnostics))
+    print("\nPress Enter to close.", flush=True)
+    with suppress(EOFError):
+        input()
+
+
+def _terminal_result(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def _run_in_terminal(args, cwd, *, on_error=None, stopped=None):
+    cwd = Path(cwd).resolve()
     terminals = (
         ("xdg-terminal-exec", (f"--dir={cwd}", "--")),
         ("x-terminal-emulator", ("-e",)),
@@ -951,14 +1103,24 @@ def _run_in_terminal(args, cwd):
         ("xfce4-terminal", ("--execute",)),
         ("xterm", ("-e",)),
     )
-    with TemporaryDirectory(prefix="lopaca-command-") as directory:
+    # The terminal launcher can hand off to a desktop process with a different /tmp.
+    with TemporaryDirectory(prefix=".lopaca-command-", dir=cwd.parent) as directory:
         result = Path(directory) / "result"
         started = result.with_suffix(".started")
+        wrapper = result.with_name("run.py")
+        # Keep the exact approved arguments out of desktop launchers' argument escaping.
+        wrapper.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+            "from agentic import _terminal_command\n"
+            f"_terminal_command(Path({str(result)!r}), {list(args)!r}, {str(cwd)!r})\n",
+            encoding="utf-8",
+        )
         for name, options in terminals:
             if terminal := shutil.which(name):
                 launcher = subprocess.Popen(
-                    [terminal, *options, "/bin/sh", "-c", _TERMINAL_COMMAND,
-                     "lopaca-command", str(result), *args],
+                    [terminal, *options, sys.executable, str(wrapper)],
                     cwd=cwd,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
@@ -972,10 +1134,14 @@ def _run_in_terminal(args, cwd):
         pid = None
         while True:
             launch_code = launcher.poll()
-            if result.is_file() and (status := result.read_text().strip()).isdecimal():
-                code = int(status)
-                note = f"Command failed with exit code {code}. See the terminal for details."
-                return "", code, note if code else None
+            if (completed := _terminal_result(result)) is not None:
+                return completed
+            if on_error and result.with_suffix(".error").exists():
+                on_error()
+                on_error = None
+            if stopped and stopped():
+                result.with_suffix(".stop").touch()
+                stopped = None
             if (
                 pid is None and started.is_file()
                 and (value := started.read_text().strip()).isdecimal()
@@ -983,10 +1149,16 @@ def _run_in_terminal(args, cwd):
                 pid = int(value)
             if pid is not None:
                 try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    if not result.is_file() or not result.read_text().strip().isdecimal():
-                        return "", None, "The terminal closed without reporting a result."
+                    # /proc also detects an exited wrapper whose parent has not reaped it.
+                    state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+                except (FileNotFoundError, ProcessLookupError):
+                    state = "X"
+                if state in ("X", "Z"):
+                    completed = _terminal_result(result)
+                    return (
+                        "Terminal closed before the command finished."
+                        if completed is None else completed
+                    )
             elif launch_code:
                 raise RuntimeError(f"The terminal launcher exited with code {launch_code}.")
             elif time.monotonic() >= deadline:
@@ -994,52 +1166,99 @@ def _run_in_terminal(args, cwd):
             time.sleep(0.1)
 
 
-def run_command(args, cwd, *, on_output=None):
-    """Run a reviewed command and return its output, exit code and optional status."""
-    if command_needs_terminal(args, cwd):
-        return _run_in_terminal(args, cwd)
-    output = b""
-    dirty = wrote_stderr = False
-    next_update = 0
-    deadline = time.monotonic() + 120
+_TERMINAL_ESCAPE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])"
+)
+
+
+def _plain_diagnostics(diagnostics):
+    text = _TERMINAL_ESCAPE.sub("", diagnostics.decode(errors="replace"))
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _write_terminal_diagnostics(data):
+    # Preserve normal tty output processing. Reposition the cursor after a line feed
+    # only when a terminal program has disabled automatic CR/LF translation.
+    fd = sys.stderr.fileno()
+    with suppress(termios.error):
+        flags = termios.tcgetattr(fd)[1]
+        if flags & (termios.OPOST | termios.ONLCR) != (termios.OPOST | termios.ONLCR):
+            data = re.sub(rb"(?<!\r)\n", b"\r\n", data)
+    sys.stderr.buffer.write(data)
+    sys.stderr.buffer.flush()
+
+
+def _diagnostic_text(diagnostics, terminal):
+    text = _plain_diagnostics(diagnostics)
+    if terminal:
+        # Input prompts can appear on stderr without a newline.
+        lines, newline, tail = text.rpartition("\n")
+        if tail and not re.search(r"warning|error|critical|fatal", tail, re.IGNORECASE):
+            text = lines + newline
+    return text.strip()
+
+
+def _command_diagnostics(args, cwd=None, *, terminal=False, on_error=None, stopped=None):
+    diagnostics = b""
+    check_after = float("inf")
+    kill_after = None
     with (
         subprocess.Popen(
-            args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            args, cwd=cwd, stdin=None if terminal else subprocess.DEVNULL,
+            stdout=None if terminal else subprocess.DEVNULL, stderr=subprocess.PIPE,
+            start_new_session=not terminal,
         ) as process,
         selectors.DefaultSelector() as selector,
     ):
-        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
-        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
-        while selector.get_map() or process.poll() is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                process.kill()
-                return output.decode(errors="replace").strip(), None, "Command timed out."
-            events = selector.select(min(remaining, 0.1) if process.poll() is None else 0)
-            if not events and process.poll() is not None:
-                break  # A detached child can keep an output pipe open after the command exits.
-            for key, _ in events:
-                data = os.read(key.fd, 65536)
-                if not data:
-                    selector.unregister(key.fileobj)
-                    continue
-                dirty = True
-                output = (output + data)[-5000:]
-                if key.data == "stderr":
-                    if not wrote_stderr:
-                        next_update = 0  # Show the first diagnostic even during stdout progress.
-                    wrote_stderr = True
+        stream = process.stderr
+        selector.register(stream, selectors.EVENT_READ)
+        while True:
+            exited = process.poll() is not None
+            if selector.select(0 if exited else 0.1):
+                data = os.read(stream.fileno(), 65536)
+                if data:
+                    if terminal:
+                        _write_terminal_diagnostics(data)
+                    diagnostics = (diagnostics + data)[-5000:]
+                    check_after = min(check_after, time.monotonic() + 0.2)
+                else:
+                    # The command can close stderr before it exits.
+                    selector.unregister(stream)
+            if exited:
+                break
             now = time.monotonic()
-            if on_output and dirty and now >= next_update and process.poll() is None:
-                on_output(output.decode(errors="replace").strip(), wrote_stderr)
-                dirty = False
-                next_update = now + 0.25
+            if on_error and now >= check_after:
+                if _diagnostic_text(diagnostics, terminal):
+                    on_error()
+                    on_error = None
+                check_after = float("inf")
+            if stopped and stopped() and kill_after is None:
+                with suppress(ProcessLookupError):
+                    if terminal:
+                        process.terminate()
+                    else:
+                        os.killpg(process.pid, signal.SIGTERM)
+                kill_after = now + 2
+            elif kill_after is not None and now >= kill_after:
+                with suppress(ProcessLookupError):
+                    if terminal:
+                        process.kill()
+                    else:
+                        os.killpg(process.pid, signal.SIGKILL)
+                kill_after = float("inf")
+            if not selector.get_map() and not stopped and (not on_error or now >= check_after):
+                break
         code = process.wait()
-    note = (
-        "Command reported an error or warning and exited with code 0."
-        if code == 0 and wrote_stderr else None
+    return _diagnostic_text(diagnostics, terminal and not code) or (
+        f"Command failed with exit code {code}." if code else ""
     )
-    return output.decode(errors="replace").strip(), code, note
+
+
+def run_command(args, cwd, *, on_error=None, stopped=None):
+    """Return diagnostics after the approved command exits, or empty text on success."""
+    if command_needs_terminal(args, cwd):
+        return _run_in_terminal(args, cwd, on_error=on_error, stopped=stopped)
+    return _command_diagnostics(args, cwd, on_error=on_error, stopped=stopped)
 
 
 def _write_target(path, cwd):

@@ -16,6 +16,7 @@ from itertools import accumulate
 from pathlib import Path
 
 from agentic import (
+    CREATE_FILE_TOOL,
     FILE_TOOLS,
     RUNTIME_TOOLS,
     VIEW_IMAGE_TOOL,
@@ -127,8 +128,10 @@ def _stream_packet(data):
     return chunk
 
 
-def chat_tools(*, files, memories, vision=False, pdf_pages=False):
+def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes=False):
     tools = RUNTIME_TOOLS + FILE_TOOLS if files else RUNTIME_TOOLS
+    if files and project_writes:
+        tools = [*tools, CREATE_FILE_TOOL]
     if files and vision:
         tools = [*tools, VIEW_IMAGE_TOOL]
     if files and pdf_pages:
@@ -710,6 +713,7 @@ class LlamaClient:
         image_paths=(),
         pdf_pages=False,
         enable_pdf_vision=None,
+        can_write_projects=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
         with closing(_DebugCapture()) as self._capture:
@@ -742,7 +746,7 @@ class LlamaClient:
             self._context_retry = self._context_expanding = expand_context
             tools = chat_tools(
                 files=files is not None, memories=memory_view is not None, vision=vision,
-                pdf_pages=pdf_pages,
+                pdf_pages=pdf_pages, project_writes=bool(can_write_projects),
             )
             self._context_tools = tools
             self.last_context_used = None
@@ -862,6 +866,7 @@ class LlamaClient:
                                     tools = chat_tools(
                                         files=True, memories=memory_view is not None,
                                         vision=True, pdf_pages=True,
+                                        project_writes=bool(can_write_projects),
                                     )
                                     self._context_tools = tools
                                 output = json.dumps({"path": path, "page": number})
@@ -876,6 +881,9 @@ class LlamaClient:
                             output = memory_view()
                         except Exception as exc:
                             output = json.dumps({"error": f"Could not read memories: {exc}"})
+                    elif name == "create_file":
+                        enabled = can_write_projects is not None and can_write_projects()
+                        output = handle_tool_call(call, files, allow_project_writes=enabled)
                     else:
                         output = handle_tool_call(call, files)
                     tool_message["content"] = output

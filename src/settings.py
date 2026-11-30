@@ -594,6 +594,7 @@ class Settings:
     preserve_thinking: bool = True
     global_memories: bool = True
     global_chat_histories: bool = True
+    allow_project_writes: bool = True
     memory_core_chars: int = 2000
     memory_context_chars: int = 4000
     memory_records: int = 500
@@ -629,6 +630,7 @@ class Settings:
 
 CHAT_SETTING_DEFAULTS = {
     "global_memories": Settings.global_memories,
+    "allow_project_writes": Settings.allow_project_writes,
     "rag_query_expansion": Settings.rag_query_expansion,
     "rag_model_indexing": Settings.rag_model_indexing,
     "history_model_indexing": Settings.history_model_indexing,

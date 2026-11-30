@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 import trained_classifiers
 from agentic import (
     CODING_INSTRUCTION,
+    LEGACY_FILE_WRITE_INSTRUCTION,
+    PROJECT_WRITE_INSTRUCTION,
     extract_commands,
     image_attachment_note,
     parse_file_heredoc,
@@ -1874,9 +1876,11 @@ class ChatController:
             if sum(len(message.get("content", "")) for message in history) < 2000:
                 return
             memories = settings["global_memories"] is True
+            project_writes = settings["allow_project_writes"] is True
             messages = [
                 self._system_message(
-                    self.settings.enable_command_approval, settings["conversation_style"], memories
+                    self.settings.enable_command_approval, settings["conversation_style"], memories,
+                    project_writes=project_writes,
                 ),
                 *self._history_messages(history, settings),
             ]
@@ -1884,7 +1888,10 @@ class ChatController:
                 messages,
                 settings["preserve_reasoning"] is True,
                 self._warm_thinking(chat, settings),
-                chat_tools(files=True, memories=memories, vision=self.client.vision_enabled),
+                chat_tools(
+                    files=True, memories=memories, vision=self.client.vision_enabled,
+                    project_writes=project_writes,
+                ),
                 capacity,
                 self._model_lock,
                 lambda: stop.is_set() or self.busy or self.model_server.busy or not self.connected,
@@ -2062,8 +2069,10 @@ class ChatController:
 
     def get_chat_settings(self, chat_id=None):
         app_settings = self.store.load_app_settings()
-        settings = {"global_chat_histories": self.settings.global_chat_histories}
-        settings.update(CHAT_SETTING_DEFAULTS | app_settings)
+        settings = CHAT_SETTING_DEFAULTS | {
+            "global_chat_histories": self.settings.global_chat_histories,
+            "allow_project_writes": self.settings.allow_project_writes,
+        } | app_settings
         if chat_id is not None:
             settings.update(self.store.load_settings(chat_id))
             settings.setdefault("exclude_from_history", False)
@@ -2112,7 +2121,12 @@ class ChatController:
             if key in ("history_model_indexing", "exclude_from_history"):
                 self.history_index.schedule(chat_id)
         if self.chat and (chat_id is None or chat_id == self.chat["id"]):
-            self._apply_chat_settings()
+            if key == "allow_project_writes":
+                self.cancel_chat_warm()
+                self.view.show_chat(self.chat, self.store.folder(self.chat["id"]))
+                self._schedule_chat_warm()
+            else:
+                self._apply_chat_settings()
 
     def set_chat_sort(self, sort_mode):
         app_settings = self.store.load_app_settings()
@@ -2289,8 +2303,12 @@ class ChatController:
         expanding = bool(start and capacity and capacity > previous)
         return (0 if expanding else start), expanding
 
-    def _system_message(self, agent_mode, style, memories):
+    def _system_message(self, agent_mode, style, memories, *, project_writes=False):
         content = build_system_prompt(agent_mode, style, memories=memories)
+        if project_writes:
+            content += PROJECT_WRITE_INSTRUCTION
+        elif agent_mode:
+            content += LEGACY_FILE_WRITE_INSTRUCTION
         if memories:
             content += MEMORY_INSTRUCTION
         return {"role": "system", "content": content}
@@ -2492,6 +2510,7 @@ class ChatController:
             self.view.dispatch(self.finish_response, "", "", None)
             return
         generation_settings = self.get_chat_settings(self._generation_chat_id)
+        project_writes = generation_settings["allow_project_writes"] is True
         memory_enabled = generation_settings["global_memories"] is True
         memory_rows = []
         expansion = None
@@ -2597,7 +2616,8 @@ class ChatController:
         messages.insert(
             0,
             self._system_message(
-                agent_mode, generation_settings["conversation_style"], memory_enabled
+                agent_mode, generation_settings["conversation_style"], memory_enabled,
+                project_writes=project_writes,
             ),
         )
         context_user_content = messages[-1]["content"]
@@ -2672,6 +2692,13 @@ class ChatController:
             )
         ))
         chat_id = self._generation_chat_id
+
+        def can_write_projects():
+            return (
+                not self.stop_requested
+                and self.get_chat_settings(chat_id)["allow_project_writes"] is True
+            )
+
         answer, reasoning, error = self.client.stream(
             messages,
             preserve_thinking,
@@ -2695,6 +2722,7 @@ class ChatController:
             image_paths=images,
             pdf_pages=pdf_pages,
             enable_pdf_vision=lambda: self._enable_pdf_vision(chat_id),
+            can_write_projects=can_write_projects if project_writes else None,
         )
         finished_at = time.time()
         self._generation_answer_complete = not error and not self.stop_requested
@@ -2949,25 +2977,40 @@ class ChatController:
                     break
         self._drain_messages()
 
-    def commands_in(self, text):
-        return extract_commands(text) if self.settings.enable_command_approval else []
+    def commands_in(self, text, chat_id=None):
+        if not self.settings.enable_command_approval:
+            return []
+        commands = extract_commands(text)
+        if not commands:
+            return commands
+        chat_id = chat_id or self.chat["id"]
+        if self.get_chat_settings(chat_id)["allow_project_writes"] is not True:
+            return commands
+        cwd = self.store.projects(chat_id)
+        return [
+            command for command in commands
+            if parse_file_heredoc(workspace_command(command, cwd)) is None
+        ]
 
-    def review_command(self, command, cwd=None):
-        cwd = self.store.projects(self.chat["id"]) if cwd is None else cwd
+    def review_command(self, command, cwd=None, *, chat_id=None):
+        chat_id = chat_id or self.chat["id"]
+        cwd = self.store.projects(chat_id) if cwd is None else cwd
         command = workspace_command(command, cwd)
-        risks = scan_command(command, cwd, self.settings)
         file_write = parse_file_heredoc(command)
+        if file_write and self.get_chat_settings(chat_id)["allow_project_writes"] is True:
+            return "error", "File-write buttons are disabled in Project writing mode.", [], command
+        risks = scan_command(command, cwd, self.settings)
         if file_write:
             return "file", file_write, risks, command
         args, error = prepare_command(command)
         return ("error", error, risks, command) if error else ("command", args, risks, command)
 
     def review_command_async(self, command, callback):
-        cwd = self.store.projects(self.chat["id"])
+        chat_id = self.chat["id"]
 
         def inspect():
             try:
-                result = self.review_command(command, cwd)
+                result = self.review_command(command, chat_id=chat_id)
             except Exception as exc:
                 self.view.dispatch(callback, None, str(exc))
             else:
@@ -2975,35 +3018,38 @@ class ChatController:
 
         threading.Thread(target=inspect, daemon=True).start()
 
-    def create_file(self, path, contents):
+    def create_file(self, path, contents, *, chat_id=None):
+        chat_id = chat_id or self.chat["id"]
+        cwd = self.store.projects(chat_id)
+        if not cwd.is_dir() or self.get_chat_settings(chat_id)["allow_project_writes"] is True:
+            return
         try:
             self.view.append_message(
                 "assistant",
-                f"Created `{write_file(path, contents, self.store.projects(self.chat['id']))}`.",
+                f"Created `{write_file(path, contents, cwd)}`.",
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.view.notify(f"Could not create file: {exc}")
 
     def run_command(self, args):
+        if self.view.reveal_command_close_prompt(args):
+            return
         self.view.set_command_running(True)
         chat_id = self.chat["id"]
         cwd = self.store.projects(chat_id)
         threading.Thread(target=self._run_command, args=(args, cwd, chat_id), daemon=True).start()
 
     def _run_command(self, args, cwd, chat_id):
-        state = {"chat_id": chat_id, "running": True}
+        stop = threading.Event()
 
-        def show_output(output, stderr):
-            note = "Command reported an error or warning." if stderr else "Command output."
-            self.view.dispatch(
-                self.view.show_command_result, state, output[-5000:], None, note, False,
-            )
+        def offer_close():
+            self.view.dispatch(self.view.offer_close_command, (chat_id, tuple(args)), stop)
 
         try:
-            output, exit_code, note = run_command(args, cwd, on_output=show_output)
+            diagnostics = run_command(args, cwd, on_error=offer_close, stopped=stop.is_set)
         except Exception as exc:
-            output, exit_code, note = "", None, f"Command could not be run: {exc}"
-        self.view.dispatch(self.view.show_command_result, state, output[-5000:], exit_code, note)
+            diagnostics = f"Command could not be run: {exc}"
+        self.view.dispatch(self.view.show_command_result, chat_id, diagnostics, stop)
 
 
 def main():

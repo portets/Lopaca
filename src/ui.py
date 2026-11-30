@@ -1093,6 +1093,7 @@ class ChatWindow(Adw.ApplicationWindow):
         self._notification_deadline = 0
         self._notification_model_busy = False
         self._running_commands = 0
+        self._command_close_prompts = {}
         self._condensing_context = False
         self._response_row = None
         self._response_chat_id = None
@@ -2118,6 +2119,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self._earlier_prose = None
         for index, message in enumerate(messages[self._history_start :]):
             self._append_history_message(message, attach=True, page_prose=index == 0)
+        for stop, (key, _) in tuple(self._command_close_prompts.items()):
+            if key[0] == self.chat["id"] and not stop.is_set():
+                self.offer_close_command(key, stop)
         self._refresh_message_dates()
         first = self.transcript.get_first_child()
         if first is not None:
@@ -2571,7 +2575,7 @@ class ChatWindow(Adw.ApplicationWindow):
             append_markdown(
                 self.current_content,
                 tail[:end],
-                self.controller.commands_in,
+                lambda text: self.controller.commands_in(text, self._response_chat_id),
                 self._review_command,
                 images=self.current_answer.images,
             )
@@ -2929,6 +2933,12 @@ class ChatWindow(Adw.ApplicationWindow):
                 "Exclude From History",
                 "Keep this chat out of cross-chat history searches.",
             )
+        add_switch(
+            "allow_project_writes",
+            "Allow Writing to Projects Folder",
+            "Let the model save files in this chat's projects folder. Turn off to review "
+            "file writes with command buttons.",
+        )
         add_switch(
             "rag_query_expansion",
             "Expand Retrieval Searches",
@@ -4749,18 +4759,21 @@ class ChatWindow(Adw.ApplicationWindow):
         kind, payload, risks, command = result
         if kind == "file":
             path, contents = payload
+            chat_id = self.chat["id"]
             self._show_command_approval(
                 "Create this file?",
                 f"File: {path}",
                 command,
                 "Create file",
-                lambda: self.controller.create_file(path, contents),
+                lambda: self.controller.create_file(path, contents, chat_id=chat_id),
                 risks,
             )
             return
         if kind == "error":
             self.notify(payload)
             self._show_alert("Cannot prepare command", payload)
+            return
+        if self.reveal_command_close_prompt(payload):
             return
         self._show_command_approval(
             "Run this command?",
@@ -4957,31 +4970,74 @@ class ChatWindow(Adw.ApplicationWindow):
             "commands", "Running command" if self._running_commands else "", 15,
         )
 
-    def show_command_result(self, state, output, exit_code, note, finished=True):
-        message = note or (
-            "Command exited with code 0."
-            if exit_code == 0
-            else f"Command failed with exit code {exit_code}."
+    def _remove_command_close_prompt(self, stop):
+        prompt = self._command_close_prompts.pop(stop, None)
+        if prompt and prompt[1] is not None:
+            row = prompt[1]
+            if row.get_parent() is self.transcript:
+                before, after = row.get_prev_sibling(), row.get_next_sibling()
+                self.transcript.remove(row)
+                # Remove the date separator when this was its only message.
+                if hasattr(before, "message_date") and (
+                    after is None or hasattr(after, "message_date")
+                ):
+                    self.transcript.remove(before)
+
+    def reveal_command_close_prompt(self, args):
+        key = self.chat["id"], tuple(args)
+        for stop, (pending_key, row) in self._command_close_prompts.items():
+            if pending_key != key:
+                continue
+            if stop.is_set():
+                self.notify("Command is closing.")
+            elif row is None or row.get_parent() is not self.transcript:
+                self.offer_close_command(key, stop)
+                self.scroll_bottom(True)
+            else:
+                valid, bounds = row.compute_bounds(self.transcript)
+                if valid:
+                    adjustment = self.transcript_scroll.get_vadjustment()
+                    self.follow_output = False
+                    self._set_scroll_value(
+                        adjustment, bounds.get_y() - adjustment.get_page_size() / 3
+                    )
+                else:
+                    self.scroll_bottom(True)
+            return True
+        return False
+
+    def offer_close_command(self, key, stop):
+        row = None
+        if self.chat["id"] == key[0]:
+            wrapper = self.append_message("assistant", "Errors reported, close program?")
+            row = wrapper.message_row
+            close = Gtk.Button(label="Close", halign=Gtk.Align.START)
+
+            def requested(_button):
+                stop.set()
+                self._remove_command_close_prompt(stop)
+                self._command_close_prompts[stop] = key, None
+
+            close.connect("clicked", requested)
+            wrapper.append(close)
+            self.scroll_bottom()
+        self._command_close_prompts[stop] = key, row
+        return False
+
+    def show_command_result(self, chat_id, diagnostics, stop):
+        self._remove_command_close_prompt(stop)
+        message = (
+            "Command reported an error or warning:" if diagnostics
+            else "Command completed successfully."
         )
-        if state.pop("running", False):
-            self.set_command_running(False)
-        if self.chat["id"] != state["chat_id"]:
-            if finished and (exit_code != 0 or note):
-                self.notify(message)
+        self.set_command_running(False)
+        if self.chat["id"] != chat_id:
+            self.notify(f"{message} {diagnostics}".strip())
             return False
-        wrapper = state.get("wrapper")
-        if wrapper is None or wrapper.message_row.get_parent() is not self.transcript:
-            wrapper = self.append_message("assistant", "")
-            heading = MarkdownText()
-            wrapper.append(heading)
-            state.update(wrapper=wrapper, heading=heading, code=None)
-        state["heading"].set_text(message)
-        if output and state["code"] is None:
-            state["code"] = append_code_block(wrapper, output)
-        elif state["code"] is not None:
-            state["code"][1].set_text(output)
-            state["code"][0].set_visible(bool(output))
-        wrapper.message_row.message_text = f"{message}\n\n{output}" if output else message
+        wrapper = self.append_message("assistant", message)
+        if diagnostics:
+            append_code_block(wrapper, diagnostics)
+            wrapper.message_row.message_text = f"{message}\n\n{diagnostics}"
         self.scroll_bottom()
         return False
 
