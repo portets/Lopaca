@@ -16,9 +16,9 @@ from itertools import accumulate
 from pathlib import Path
 
 from agentic import (
-    CREATE_FILE_TOOL,
-    EDIT_FILE_TOOL,
     FILE_TOOLS,
+    PROJECT_WRITE_TOOL_NAMES,
+    PROJECT_WRITE_TOOLS,
     RUNTIME_TOOLS,
     VIEW_IMAGE_TOOL,
     VIEW_PDF_PAGE_TOOL,
@@ -132,7 +132,7 @@ def _stream_packet(data):
 def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes=False):
     tools = RUNTIME_TOOLS + FILE_TOOLS if files else RUNTIME_TOOLS
     if files and project_writes:
-        tools = [*tools, CREATE_FILE_TOOL, EDIT_FILE_TOOL]
+        tools = [*tools, *PROJECT_WRITE_TOOLS]
     if files and vision:
         tools = [*tools, VIEW_IMAGE_TOOL]
     if files and pdf_pages:
@@ -882,7 +882,7 @@ class LlamaClient:
                             output = memory_view()
                         except Exception as exc:
                             output = json.dumps({"error": f"Could not read memories: {exc}"})
-                    elif name in {"create_file", "edit_file"}:
+                    elif name in PROJECT_WRITE_TOOL_NAMES:
                         enabled = can_write_projects is not None and can_write_projects()
                         output = handle_tool_call(call, files, allow_project_writes=enabled)
                     else:

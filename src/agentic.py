@@ -175,11 +175,13 @@ FILE_TOOLS = [
     ),
     _tool(
         "list_file_backups",
-        "List available backups for an original projects/ path, newest first. Each entry "
-        "has a saved time and a path you can open with read_file or review_file. To restore "
-        "the version before a specific change, inspect backups from newest to oldest and use "
-        "the newest one you can verify predates that change. Compare adjacent revisions if "
-        "needed. Ask for clarification if the change cannot be identified. Backups are read-only.",
+        "List available backups for an original projects/ path, newest first. Lopaca keeps "
+        "only the eight most recent backups per file. Each entry has a permanent version "
+        "name, saved time, and readable path. "
+        "Open the newest listed path first with read_file or review_file. Inspect older "
+        "entries as needed to find the latest one that matches the request. Pass the "
+        "verified version from this list to revert_file_from_backup. Ask for clarification "
+        "if none can be verified. Backups are read-only.",
         {"path": {"type": "string"}},
         ["path"],
     ),
@@ -189,7 +191,8 @@ FILE_TOOLS = [
         "knowledge packs. Search all sources unless the request or a known path identifies "
         "one. Optional glob examples: **/*.py for all levels, documents/*.py for one level, "
         "knowledge/** for packs only. Empty query lists local paths; packs need a query. "
-        "Pass returned paths directly to read_file. No shell or regex.",
+        "Pass returned paths directly to read_file. Use list_file_backups for older "
+        "versions of a project file. No shell or regex.",
         {
             "query": {"type": "string"},
             "pattern": {"type": "string"},
@@ -199,14 +202,15 @@ FILE_TOOLS = [
     ),
 ]
 
+_PROJECT_BACKUP_LIMIT = 8
+
 CREATE_FILE_TOOL = _tool(
     "create_file",
     "Save a UTF-8 text file under this chat's projects/ folder. Use it for requested "
     "files, edits, and runnable programs, even when the user does not specify a filename. "
     "Provide the entire file content. A path may start with "
     "projects/ or be relative to it. If it already exists, choose another name or explicitly "
-    "set replace=true. A pre-existing file is backed up once per response. "
-    "This tool cannot execute files.",
+    "set replace=true. This tool cannot execute files.",
     {
         "path": {"type": "string"},
         "contents": {"type": "string"},
@@ -222,7 +226,7 @@ EDIT_FILE_TOOL = _tool(
     "once in the original file. A batch is saved only if all matches are unique and do "
     "not overlap. Include surrounding text if a match is ambiguous. "
     "To insert text, include the anchor in both strings. To delete text, use empty new_text. "
-    "The original is backed up once per response. This tool cannot execute files.",
+    "This tool cannot execute files.",
     {
         "path": {"type": "string"},
         "old_text": {"type": "string"},
@@ -243,6 +247,47 @@ EDIT_FILE_TOOL = _tool(
     },
     ["path"],
 )
+
+COPY_FILES_TOOL = _tool(
+    "copy_files",
+    "Copy files or folders from this chat's documents/ or projects/ into projects/. "
+    "Use it to bring in files or dependencies before editing. Each source needs its "
+    "documents/ or projects/ prefix. Leave destination out to keep its name, or specify "
+    "a new projects/ path to rename the copy. Existing destinations and project backups "
+    "are protected. Reports success or failure for each item.",
+    {
+        "copies": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string"},
+                    "destination": {"type": "string"},
+                },
+                "required": ["source"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    ["copies"],
+)
+
+REVERT_FILE_TOOL = _tool(
+    "revert_file_from_backup",
+    "Restore an original projects/ file from one of its own backups. Use list_file_backups "
+    "and read the selected backup path in this reply to verify it before restoring. "
+    "Pass the original file path and copy the selected version name exactly as listed. "
+    "If a known run command applies, repeat it in a fenced bash block in the final reply.",
+    {
+        "path": {"type": "string"},
+        "version": {"type": "string"},
+    },
+    ["path", "version"],
+)
+
+PROJECT_WRITE_TOOLS = (CREATE_FILE_TOOL, EDIT_FILE_TOOL, COPY_FILES_TOOL, REVERT_FILE_TOOL)
+PROJECT_WRITE_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in PROJECT_WRITE_TOOLS)
 
 # Lopaca supplies the image bytes as a multimodal tool result.
 VIEW_IMAGE_TOOL = _tool(
@@ -289,7 +334,7 @@ def _relative_file(name):
 @contextmanager
 def _open_directory(root, parts, *, create=False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, flags)
+    fd = os.dup(root) if isinstance(root, int) else os.open(root, flags)
     try:
         for part in parts:
             if create:
@@ -317,7 +362,18 @@ def _staged_file(directory, write):
 
 
 _PROJECT_WRITE_LOCK = Lock()
-_PROJECT_BACKUP_LIMIT = 8
+_BACKUP_VERSION = re.compile(r"revision-([1-9][0-9]*)")
+
+
+def _backup_entries(directory):
+    """List backup revisions newest first."""
+    entries = []
+    with os.scandir(directory) as contents:
+        for entry in contents:
+            match = _BACKUP_VERSION.fullmatch(entry.name)
+            if match and entry.is_file(follow_symlinks=False):
+                entries.append((int(match[1]), entry.name))
+    return sorted(entries, reverse=True)
 
 
 def _replace_text_matches(text, edits):
@@ -360,6 +416,29 @@ def _open_regular_file(directory, name):
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Only regular files are supported.")
         yield stream, info
+
+
+def _copy_entry(source_fd, source, destination_fd, destination):
+    """Copy into a private staging directory without following links."""
+    info = os.stat(source, dir_fd=source_fd, follow_symlinks=False)
+    if stat.S_ISDIR(info.st_mode):
+        with _open_directory(source_fd, (source,)) as source_dir:
+            os.mkdir(destination, dir_fd=destination_fd)
+            with (
+                _open_directory(destination_fd, (destination,)) as destination_dir,
+                os.scandir(source_dir) as entries,
+            ):
+                for entry in entries:
+                    _copy_entry(source_dir, entry.name, destination_dir, entry.name)
+        return True
+    with _open_regular_file(source_fd, source) as (previous, info):
+        fd = os.open(
+            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=destination_fd
+        )
+        with os.fdopen(fd, "wb") as output:
+            shutil.copyfileobj(previous, output)
+            os.fchmod(output.fileno(), info.st_mode & 0o777)
+    return False
 
 
 class DocumentFiles:
@@ -420,7 +499,9 @@ class DocumentFiles:
     def read_file(self, path, start_line=1, line_count=100):
         return _line_excerpt(path, self.text(path).splitlines(), start_line, line_count)
 
-    def search_files(self, query="", pattern="**/*", case_sensitive=False, *, _deadline=None):
+    def search_files(
+        self, query="", pattern="**/*", case_sensitive=False, *, _deadline=None, exclude_root=()
+    ):
         if (
             not isinstance(query, str)
             or not isinstance(pattern, str)
@@ -443,11 +524,16 @@ class DocumentFiles:
         for directory, folders, files in entries:
             if time.monotonic() > deadline:
                 return {"matches": matches[:20], "truncated": True, "files_scanned": scanned}
+            directory = Path(directory)
             folders[:] = sorted(
-                folder for folder in folders if not (Path(directory) / folder).is_symlink()
+                folder for folder in folders
+                if not (directory == self.root and folder in exclude_root)
+                and not (directory / folder).is_symlink()
             )
             for filename in sorted(files):
-                relative = (Path(directory) / filename).relative_to(self.root).as_posix()
+                relative = (directory / filename).relative_to(self.root)
+                if relative.parts and relative.parts[0] in exclude_root:
+                    continue
                 scanned += 1
                 if (
                     scanned > 2000
@@ -458,6 +544,7 @@ class DocumentFiles:
                     return {"matches": matches[:20], "truncated": True, "files_scanned": scanned}
                 if not PurePosixPath(relative).full_match(pattern):
                     continue
+                relative = relative.as_posix()
                 name_matches = not query or needle in (
                     relative if case_sensitive else relative.casefold()
                 )
@@ -501,6 +588,8 @@ class ChatFiles:
         self.chat_folder = Path(chat_folder)
         # One ChatFiles instance serves all tool calls in a response.
         self._written_projects = set()
+        self._rollback_backups = set()
+        self._copied_project_dirs = set()
         self.roots = {
             name: DocumentFiles(self.chat_folder / name) for name in ("projects", "documents")
         }
@@ -547,7 +636,7 @@ class ChatFiles:
                         "error": "This path exists. Choose another name or use replace=true.",
                     }
                 with _open_regular_file(fd, relative.name) as (previous, info):
-                    self._replace_project_file(result, relative, fd, staged, previous, info)
+                    self._replace_project_file(relative, fd, staged, previous, info)
             self._written_projects.add(relative)
         return {**result, "status": "saved"}
 
@@ -557,6 +646,66 @@ class ChatFiles:
         if relative.parts[0] == "backups":
             raise ValueError("projects/backups is read-only. Use the original project file path.")
         return relative
+
+    def copy_files(self, copies):
+        if not isinstance(copies, list) or not copies:
+            raise ValueError("Provide a non-empty copies array.")
+        results = []
+        for item in copies:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("source"), str)
+                or not item.keys() <= {"source", "destination"}
+                or ("destination" in item and not isinstance(item["destination"], str))
+            ):
+                results.append({"error": "Use a source path and optional destination path."})
+                continue
+            try:
+                results.append(self._copy_project_entry(item["source"], item.get("destination")))
+            except (OSError, ValueError) as exc:
+                results.append({**item, "error": str(exc)})
+        return {"copies": results}
+
+    def _copy_project_entry(self, source, destination):
+        root, separator, relative = source.partition("/")
+        if not separator or root not in self.roots:
+            raise ValueError("Copy sources must start with documents/ or projects/.")
+        source_path = (
+            self._project_path(source) if root == "projects" else _relative_file(relative)
+        )
+        target = self._project_path(source_path.name if destination is None else destination)
+        if root == "projects" and target.is_relative_to(source_path):
+            raise ValueError("Choose a new destination outside the source path.")
+        with (
+            _PROJECT_WRITE_LOCK,
+            _open_directory(self.chat_folder, (root, *source_path.parts[:-1])) as source_fd,
+            _open_directory(
+                self.chat_folder, ("projects", *target.parts[:-1]), create=True
+            ) as target_fd,
+        ):
+            stage = f".lopaca-{uuid4().hex}.tmp"
+            os.mkdir(stage, mode=0o700, dir_fd=target_fd)
+            try:
+                with _open_directory(target_fd, (stage,)) as stage_fd:
+                    folder = _copy_entry(source_fd, source_path.name, stage_fd, "copy")
+                    if folder:
+                        # Reserve the name first so publishing cannot overwrite an existing folder.
+                        os.mkdir(target.name, dir_fd=target_fd)
+                        try:
+                            os.rename(
+                                "copy", target.name, src_dir_fd=stage_fd, dst_dir_fd=target_fd
+                            )
+                        except OSError:
+                            with suppress(OSError):
+                                os.rmdir(target.name, dir_fd=target_fd)
+                            raise
+                        self._copied_project_dirs.add(target)
+                    else:
+                        os.link("copy", target.name, src_dir_fd=stage_fd, dst_dir_fd=target_fd)
+                        self._written_projects.add(target)
+            finally:
+                shutil.rmtree(stage, dir_fd=target_fd)
+        return {"source": f"{root}/{source_path}", "path": f"projects/{target}", "status": "copied"}
 
     @staticmethod
     def _project_backup_folder(relative):
@@ -575,9 +724,9 @@ class ChatFiles:
             suppress(FileNotFoundError),
             _open_directory(self.chat_folder, ("projects", "backups", backup)) as revisions,
         ):
-            for version in range(1, _PROJECT_BACKUP_LIMIT + 1):
+            for _, version in _backup_entries(revisions)[:_PROJECT_BACKUP_LIMIT]:
                 with suppress(FileNotFoundError):
-                    info = os.stat(str(version), dir_fd=revisions, follow_symlinks=False)
+                    info = os.stat(version, dir_fd=revisions, follow_symlinks=False)
                     if stat.S_ISREG(info.st_mode):
                         saved_at = datetime.fromtimestamp(info.st_mtime).astimezone()
                         versions.append({
@@ -586,6 +735,32 @@ class ChatFiles:
                             "saved_at": saved_at.isoformat(timespec="seconds"),
                         })
         return {"path": f"projects/{relative}", "backups": versions}
+
+    def revert_file_from_backup(self, path, version):
+        if not isinstance(path, str):
+            raise ValueError("Use the original project file path.")
+        if not isinstance(version, str) or not _BACKUP_VERSION.fullmatch(version):
+            raise ValueError("Choose a version from list_file_backups.")
+        relative = self._project_path(path)
+        backup = self._project_backup_folder(relative)
+        with (
+            _PROJECT_WRITE_LOCK,
+            _open_directory(self.chat_folder, ("projects", "backups", backup)) as revisions,
+            _open_regular_file(revisions, version) as (saved, _),
+            _open_directory(
+                self.chat_folder, ("projects", *relative.parts[:-1]), create=True
+            ) as fd,
+            _staged_file(fd, lambda stream: shutil.copyfileobj(saved, stream)) as staged,
+        ):
+            # Stage the selected contents before saving the current file can expire a backup.
+            try:
+                os.link(staged, relative.name, src_dir_fd=fd, dst_dir_fd=fd)
+            except FileExistsError:
+                with _open_regular_file(fd, relative.name) as (previous, info):
+                    self._replace_project_file(
+                        relative, fd, staged, previous, info, rollback=True
+                    )
+        return {"path": f"projects/{relative}", "status": "restored"}
 
     def edit_file(self, path, old_text=None, new_text=None, *, edits=None):
         if not isinstance(path, str):
@@ -609,32 +784,44 @@ class ChatFiles:
                 return {**result, "status": "unchanged"}
             previous.seek(0)
             with _staged_file(fd, lambda stream: stream.write(updated.encode("utf-8"))) as staged:
-                self._replace_project_file(result, relative, fd, staged, previous, info)
+                self._replace_project_file(relative, fd, staged, previous, info)
         return {**result, "status": "saved"}
 
-    def _replace_project_file(self, result, relative, fd, staged, previous, info):
+    def _replace_project_file(self, relative, fd, staged, previous, info, *, rollback=False):
         os.chmod(staged, info.st_mode & 0o777, dir_fd=fd)
-        if relative not in self._written_projects:
-            result["backup"] = self._save_project_backup(relative, previous)
-            self._written_projects.add(relative)
+        tracked = self._rollback_backups if rollback else self._written_projects
+        if relative not in tracked and (
+            rollback or self._copied_project_dirs.isdisjoint(relative.parents)
+        ):
+            self._save_project_backup(relative, previous, info.st_size)
+            tracked.add(relative)
         os.replace(staged, relative.name, src_dir_fd=fd, dst_dir_fd=fd)
 
-    def _save_project_backup(self, relative, previous):
+    def _save_project_backup(self, relative, previous, size):
         backup = self._project_backup_folder(relative)
-        with (
-            _open_directory(
-                self.chat_folder, ("projects", "backups", backup), create=True
-            ) as revisions,
-            _staged_file(revisions, lambda stream: shutil.copyfileobj(previous, stream)) as old,
-        ):
-            for version in range(_PROJECT_BACKUP_LIMIT - 1, 0, -1):
-                with suppress(FileNotFoundError):
-                    os.replace(
-                        str(version), str(version + 1),
-                        src_dir_fd=revisions, dst_dir_fd=revisions,
-                    )
-            os.replace(old, "1", src_dir_fd=revisions, dst_dir_fd=revisions)
-        return f"projects/backups/{backup}/1"
+        with _open_directory(
+            self.chat_folder, ("projects", "backups", backup), create=True
+        ) as revisions:
+            entries = _backup_entries(revisions)
+            # A restored, unedited file is already saved under its original revision name.
+            for _, saved_name in entries[:_PROJECT_BACKUP_LIMIT]:
+                with _open_regular_file(revisions, saved_name) as (saved, saved_info):
+                    if saved_info.st_size != size:
+                        continue
+                    previous.seek(0)
+                    chunks = iter(lambda: previous.read(64 * 1024), b"")
+                    identical = all(chunk == saved.read(len(chunk)) for chunk in chunks)
+                    if identical and not saved.read(1):
+                        return
+            previous.seek(0)
+            latest = entries[0][0] if entries else 0
+            name = f"revision-{latest + 1}"
+            with _staged_file(
+                revisions, lambda stream: shutil.copyfileobj(previous, stream)
+            ) as old:
+                os.link(old, name, src_dir_fd=revisions, dst_dir_fd=revisions)
+            for _, expired in entries[_PROJECT_BACKUP_LIMIT - 1:]:
+                os.unlink(expired, dir_fd=revisions)
 
     def read_file(self, path, start_line=1, line_count=100):
         root, relative = self._local_path(path)
@@ -708,6 +895,7 @@ class ChatFiles:
                 relative if scoped else pattern,
                 case_sensitive,
                 _deadline=deadline,
+                exclude_root=("backups",) if name == "projects" else (),
             )
             matches.extend(
                 {**match, "path": f"{name}/{match['path']}"} for match in result["matches"]
@@ -746,7 +934,12 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False):
             search_files=files.search_files,
         )
         if allow_project_writes:
-            handlers.update(create_file=files.create_file, edit_file=files.edit_file)
+            handlers.update(
+                create_file=files.create_file,
+                edit_file=files.edit_file,
+                copy_files=files.copy_files,
+                revert_file_from_backup=files.revert_file_from_backup,
+            )
     try:
         if name not in handlers:
             raise ValueError(f"Unknown or unavailable tool: {name}.")
@@ -762,10 +955,10 @@ CODING_INSTRUCTION = (
     "\nFor useful terminal commands, explain their purpose and put each complete command "
     "in its own fenced bash block. Keep multiline commands and heredocs together. Lopaca "
     "executes commands only after approval. Prefer non-destructive commands and wait for "
-    "results before claiming execution. After creating or fixing a project, include a fresh "
-    "run or verification command in this reply when the user needs it to try the result, "
-    "even if the same command appeared earlier. After fixing a reported command failure, "
-    "provide the updated command or repeat the original if it should now work. "
+    "results before claiming execution. After creating, fixing, or restoring a project, "
+    "include a fresh run or verification command in this reply when the user needs it to try "
+    "the result, even if the same command appeared earlier. After fixing a reported "
+    "command failure, provide the updated command or repeat the original if it should now work. "
     "Use get_osinfo if platform details matter. "
     "Commands start in this chat's projects/ "
     "folder: run python3 example.py directly. For file tools use projects/example.py. "
@@ -779,7 +972,10 @@ PROJECT_WRITE_INSTRUCTION = (
     "Choose a sensible filename if the user leaves it open. The request already authorizes "
     "this project write. For "
     "requested edits, read the file as needed and use edit_file for targeted changes. "
-    "Use create_file with replace=true for a full rewrite or to restore a verified backup. "
+    "Use copy_files to bring documents or dependencies into projects, create_file with "
+    "replace=true for a full rewrite, and revert_file_from_backup to restore a verified backup. "
+    "Lopaca automatically keeps restore points when existing project files are changed or "
+    "rolled back. Use list_file_backups to find a version when needed. "
     "After saving, confirm the path and briefly summarize the result. Show the file contents "
     "in chat only if the user asks to see them. Use ordinary Markdown in your reply "
     "without custom XML tags. "
