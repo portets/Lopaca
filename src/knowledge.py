@@ -34,6 +34,7 @@ from rag import (
     _coherent_results,
     _connect_index,
     _create_chunks,
+    _FTSQueries,
     _literal_score,
     _literal_terms,
     _query_literals,
@@ -668,15 +669,18 @@ class KnowledgeStore:
                 return [] if _rows else ""
             expansion = expand(query) if expand else ""
             db.execute("BEGIN")
+            fts = _FTSQueries(db)
             ranked = _rank(
-                db, query, expansion, settings, require_identifiers=True, split_compounds=True
+                db, query, expansion, settings, require_identifiers=True, split_compounds=True,
+                fts=fts,
             )
             # Only query-specific casual memories become search clues; always-present core
             # memories would otherwise pull personal-topic articles into unrelated answers.
             memory_query = "\n".join(text for _, text, core in memory_rows if not core)
             if memory_query:
                 memory_ranked = _rank(
-                    db, memory_query, "", settings, require_identifiers=True, split_compounds=True
+                    db, memory_query, "", settings, require_identifiers=True, split_compounds=True,
+                    fts=fts,
                 )
                 scores, candidates = {}, {}
                 for weight, results in ((1.0, ranked), (1.0, memory_ranked)):
@@ -733,6 +737,7 @@ class KnowledgeStore:
                         query + " " + title + " " + metadata["title"],
                         expansion,
                         settings,
+                        fts=fts,
                     )
                     matching = [r for r in candidates if r[1] == source]
                     row = matching[0] if matching else None

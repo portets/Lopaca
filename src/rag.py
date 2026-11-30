@@ -1376,22 +1376,40 @@ def _index(connection, folder, settings, stopped, on_missing=None, *, on_indexin
     return changed
 
 
-def _search(connection, expression, limit, sources=()):
-    if not expression:
-        return []
-    scope = (
-        " AND rowid IN (SELECT id FROM passages WHERE source IN ("
-        + ",".join("?" for _ in sources)
-        + "))"
-        if sources
-        else ""
-    )
-    return connection.execute(
-        "SELECT rowid FROM chunks WHERE chunks MATCH ?"
-        + scope
-        + " ORDER BY bm25(chunks, 4.0, 2.0, 1.0, 0.5) LIMIT ?",
-        (expression, *sources, limit),
-    ).fetchall()
+class _FTSQueries:
+    """Reuse counts and ranked row IDs within one index's read snapshot."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.counts = {}
+        self.rankings = {}
+
+    def count(self, expression):
+        if expression not in self.counts:
+            self.counts[expression] = self.connection.execute(
+                "SELECT count(*) FROM chunks WHERE chunks MATCH ?", (expression,),
+            ).fetchone()[0]
+        return self.counts[expression]
+
+    def search(self, expression, limit, sources=()):
+        if not expression:
+            return []
+        key = (expression, *sources, limit)
+        if key not in self.rankings:
+            scope = (
+                " AND rowid IN (SELECT id FROM passages WHERE source IN ("
+                + ",".join("?" for _ in sources)
+                + "))"
+                if sources
+                else ""
+            )
+            self.rankings[key] = self.connection.execute(
+                "SELECT rowid FROM chunks WHERE chunks MATCH ?"
+                + scope
+                + " ORDER BY bm25(chunks, 4.0, 2.0, 1.0, 0.5) LIMIT ?",
+                key,
+            ).fetchall()
+        return self.rankings[key]
 
 
 def _source_scope(paths, terms, query):
@@ -1525,6 +1543,7 @@ def _rank(
     *,
     require_identifiers=False,
     split_compounds=False,
+    fts=None,
 ):
     terms = _terms(query)
     extra = [term for term in _terms(expansion) if term not in terms]
@@ -1540,14 +1559,10 @@ def _rank(
         "SELECT value FROM index_state WHERE key = 'model_indexing'"
     ).fetchone()
     evidence_field = "{body keywords}:" if hint_state and hint_state != ("off",) else "body:"
-    frequencies = {
-        term: connection.execute(
-            "SELECT count(*) FROM chunks WHERE chunks MATCH ?",
-            (_quote(term),),
-        ).fetchone()[0]
-        for term in (*terms, *extra)
-    }
-    term_search = {term: _quote(term) for term in frequencies}
+    if fts is None:
+        fts = _FTSQueries(connection)
+    term_search = {term: _quote(term) for term in (*terms, *extra)}
+    frequencies = {term: fts.count(expression) for term, expression in term_search.items()}
     compound_hits = []
     compound_components = set()
     if split_compounds and len(terms) > 1:
@@ -1567,7 +1582,7 @@ def _rank(
             clue = "(" + " OR ".join(_quote(word) for word in clues) + ")"
             splits = [term[:i] + " " + term[i:] for i in range(2, len(term) - 1)]
             alternative = "(" + " OR ".join(_quote(part) for part in splits) + ")"
-            hits = _search(connection, alternative + " AND " + clue, 8)
+            hits = fts.search(alternative + " AND " + clue, 8)
             if not hits:
                 continue
             hit_bodies = {
@@ -1596,9 +1611,7 @@ def _rank(
                         compound_components.add(rowid)
                 compound_hits.append(hits)
                 term_search[term] = "(" + " OR ".join(_quote(part) for part in [term, *found]) + ")"
-                frequencies[term] = connection.execute(
-                    "SELECT count(*) FROM chunks WHERE chunks MATCH ?", (term_search[term],)
-                ).fetchone()[0]
+                frequencies[term] = fts.count(term_search[term])
     weights = {
         term: math.log1p((total + 0.5) / (frequencies[term] + 0.5)) if frequencies[term] else 1.0
         for term in frequencies
@@ -1683,7 +1696,7 @@ def _rank(
         for rank, (rowid,) in enumerate(hits, 1):
             ranks[rowid] = max(ranks[rowid], 0.7 / (60 + rank))
     for weight, expression in expressions:
-        hits = _search(connection, expression, max(1, settings.rag_candidates), sources)
+        hits = fts.search(expression, max(1, settings.rag_candidates), sources)
         _add_rank_votes(ranks, (rowid for (rowid,) in hits), weight)
     if not ranks:
         return []

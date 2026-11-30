@@ -406,8 +406,7 @@ class HistoryIndex:
             if not _terms(subject):
                 return ""
             expansion = expand(query) if expand else ""
-            if vector_rank:
-                db.execute("BEGIN")
+            db.execute("BEGIN")
             hits = _rank(
                 db,
                 subject,
