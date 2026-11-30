@@ -2174,11 +2174,11 @@ class ChatController:
     def has_draft_attachments(self):
         return bool(self.chat and self._draft_attachments.get(self.chat["id"]))
 
-    def send(self, text):
+    def send(self, text, *, use_draft=True):
         if not self.chat:
             return False
         text = text.strip()
-        if not text and not self.has_draft_attachments():
+        if not text and not (use_draft and self.has_draft_attachments()):
             return False
         if self.model_server.busy and not self.busy and self.model_switch_target is None:
             return False
@@ -2194,8 +2194,10 @@ class ChatController:
                     self.view.confirm_model_download()
             return False
         chat_id = self.chat["id"]
-        attachments = self._draft_attachments.pop(chat_id, ())
-        self._drafts.pop(chat_id, None)
+        attachments = ()
+        if use_draft:
+            attachments = self._draft_attachments.pop(chat_id, ())
+            self._drafts.pop(chat_id, None)
         self._pending_messages.append((chat_id, text, False, attachments))
         if self.can_steer(chat_id):
             self._steering_pending = True
@@ -3030,15 +3032,17 @@ class ChatController:
         except (OSError, ValueError) as exc:
             self.view.notify(f"Could not create file: {exc}")
 
-    def run_command(self, args):
+    def run_command(self, args, command):
         if self.view.reveal_command_close_prompt(args):
             return
         self.view.set_command_running(True)
         chat_id = self.chat["id"]
         cwd = self.store.projects(chat_id)
-        threading.Thread(target=self._run_command, args=(args, cwd, chat_id), daemon=True).start()
+        threading.Thread(
+            target=self._run_command, args=(args, cwd, chat_id, command), daemon=True
+        ).start()
 
-    def _run_command(self, args, cwd, chat_id):
+    def _run_command(self, args, cwd, chat_id, command):
         stop = threading.Event()
 
         def offer_close():
@@ -3048,7 +3052,7 @@ class ChatController:
             diagnostics = run_command(args, cwd, on_error=offer_close, stopped=stop.is_set)
         except Exception as exc:
             diagnostics = f"Command could not be run: {exc}"
-        self.view.dispatch(self.view.show_command_result, chat_id, diagnostics, stop)
+        self.view.dispatch(self.view.show_command_result, chat_id, diagnostics, stop, command)
 
 
 def main():
