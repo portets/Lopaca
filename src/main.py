@@ -201,6 +201,7 @@ class ChatController:
         self._pending_messages = deque()
         self._condensing_context = False
         self._generation_chat_id = None
+        self._generation_deleted = False
         self._generation_context_used = None
         self._generation_clarification = None
         self._chat_speeds = {}
@@ -1946,6 +1947,12 @@ class ChatController:
 
     def delete_chat(self, chat_id):
         self.store.delete(chat_id)
+        if self.busy and chat_id == self._generation_chat_id:
+            self._generation_deleted = True
+            self.stop()
+        self._pending_messages = deque(
+            item for item in self._pending_messages if item[0] != chat_id
+        )
         self.history_index.delete(chat_id)
         self._chat_speeds.pop(chat_id, None)
         if self.chat and self.chat["id"] == chat_id:
@@ -1953,6 +1960,7 @@ class ChatController:
             self.open_chat(remaining[0]["id"] if remaining else self.store.create()["id"])
         else:
             self.refresh()
+            self._drain_messages()
         self._drafts.pop(chat_id, None)
         self._draft_attachments.pop(chat_id, None)
 
@@ -2244,6 +2252,7 @@ class ChatController:
                 "reconsider unfinished reasoning and avoid repeating text already provided.]"
             )
         self._generation_chat_id = chat_id
+        self._generation_deleted = False
         self._generation_context_used = None
         self._generation_answer_complete = False
         self._post_response_condensing = False
@@ -2796,8 +2805,10 @@ class ChatController:
         if (
             self.busy
             and not self.stop_requested
-            and not self._generation_answer_complete
-            and not self._condensing_context
+            and (
+                self._generation_deleted
+                or not (self._generation_answer_complete or self._condensing_context)
+            )
         ):
             self.stop_requested = True
             self.view.set_model_activity("Cancelling")
@@ -2817,6 +2828,10 @@ class ChatController:
     def finish_response(
         self, answer, reasoning, error, finished_at=None, clarification=False, request_seeds=None
     ):
+        if self._generation_deleted:
+            self._steering_pending = False
+            self._finish_saved_response(None, "", "", False, False)
+            return
         answer = self.visible_answer(answer)
         steering = self._steering_pending
         self._steering_pending = False
@@ -2914,17 +2929,20 @@ class ChatController:
             self._post_response_condensing = False
             self._condensing_context = False
             self.view.set_context_processing(False)
-        if error:
-            self.view.notify(f"Chat archive indexing unavailable: {error}")
-        self.history_index.schedule(chat["id"])
-        self.refresh()
+        if self._generation_deleted:
+            chat = None
+        if chat is not None:
+            if error:
+                self.view.notify(f"Chat archive indexing unavailable: {error}")
+            self.history_index.schedule(chat["id"])
+            self.refresh()
         self.updating_memories = False
         self.busy = False
-        if self.chat["id"] == chat["id"]:
+        if chat is not None and self.chat["id"] == chat["id"]:
             self.view.finish_response(answer, reasoning)
         else:
             self.view.end_response()
-        if steering:
+        if steering and chat is not None:
             for index, (queued_chat, text, _, attachments) in enumerate(self._pending_messages):
                 if queued_chat == chat["id"]:
                     self._pending_messages[index] = (queued_chat, text, interrupted, attachments)

@@ -1551,6 +1551,8 @@ class ChatWindow(Adw.ApplicationWindow):
     def _drain_stream(self):
         with self._stream_lock:
             incoming, self._incoming_stream = self._incoming_stream, {}
+        if self.controller._generation_deleted:
+            return False
         for callback, args in incoming.items():
             if callback == self.update_thinking:
                 callback("".join(args))
@@ -1575,6 +1577,8 @@ class ChatWindow(Adw.ApplicationWindow):
     def _flush_stream_updates(self):
         self._stream_update_id = None
         updates, self._stream_updates = self._stream_updates, {}
+        if self.controller._generation_deleted:
+            return False
         for callback, args in updates.items():
             callback(*args)
         return False

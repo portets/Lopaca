@@ -129,9 +129,7 @@ class ChatStore:
         return data
 
     def save_settings(self, chat_id, settings):
-        folder = self.folder(chat_id)
-        folder.mkdir(parents=True, exist_ok=True)
-        _write_json(folder / "chat-settings.json", settings)
+        _write_json(self.folder(chat_id) / "chat-settings.json", settings)
 
     def load_app_settings(self):
         try:
