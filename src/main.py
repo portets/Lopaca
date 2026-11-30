@@ -17,7 +17,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import thinking_classifier
+import trained_classifiers
 from agentic import (
     CODING_INSTRUCTION,
     extract_commands,
@@ -2429,14 +2429,14 @@ class ChatController:
         self.view.dispatch(self.finish_response, "", "", None)
 
     def _select_auto_thinking(self, query, history, options, embeddings):
-        eligible = embeddings is not None and thinking_classifier.eligible_prompt(query)
+        eligible = embeddings is not None and trained_classifiers.eligible_thinking_prompt(query)
         if eligible and not self.stop_requested:
             with suppress(Exception):
                 vector = embeddings.thinking_vector(query)
                 if (
                     vector is not None
                     and not self.stop_requested
-                    and (choice := thinking_classifier.classify(vector))
+                    and (choice := trained_classifiers.classify_thinking(vector))
                 ):
                     self.client.last_auto_choice = choice
                     return thinking_parameters(options[choice]), "embedding"
@@ -2469,14 +2469,14 @@ class ChatController:
         retrieved = []
         history = messages[:-1]
         previous_queries = [item["content"] for item in history if item["role"] == "user"]
+        plain_prompt = not (attached or images) and messages[-1]["content"] == query
         thinking_parameters_for_reply = self._generation_thinking
         if thinking_parameters_for_reply is None:
-            can_classify = not (attached or images) and messages[-1]["content"] == query
             thinking_parameters_for_reply, selector = self._select_auto_thinking(
                 query,
                 history,
                 self._generation_thinking_options,
-                embeddings if can_classify else None,
+                embeddings if plain_prompt else None,
             )
             print("Auto thinking:", thinking_parameters_for_reply, f"({selector})", flush=True)
         if self.stop_requested:
@@ -2624,6 +2624,9 @@ class ChatController:
                 if embeddings else None,
                 embed_query=(
                     embeddings.query_vector if embeddings and embeddings.classifier_ready else None
+                ),
+                skip_search=(
+                    embeddings.skip_knowledge_search if embeddings and plain_prompt else None
                 ),
             )
         except Exception as exc:

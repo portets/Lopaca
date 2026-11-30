@@ -20,7 +20,7 @@ from http.client import HTTPConnection, HTTPException
 from itertools import batched
 from pathlib import Path
 
-import thinking_classifier
+import trained_classifiers
 from model_server import ModelServer
 from packs import VECTOR_DIMENSIONS, optional_numpy
 from rag import _literal_score, _literal_terms, _query_literals
@@ -164,6 +164,17 @@ class _EmbeddingSession:
         self.start()
         return self.query_vector(query, for_thinking=True) if self.classifier_ready else None
 
+    def skip_knowledge_search(self, query):
+        if (
+            self.ready
+            and self.classifier_ready
+            and trained_classifiers.eligible_knowledge_prompt(query)
+        ):
+            with suppress(Exception):
+                vector = self.query_vector(query)
+                return vector is not None and trained_classifiers.skip_knowledge(vector)
+        return False
+
     def start(self):
         with self._lock:
             if (
@@ -302,15 +313,15 @@ class _EmbeddingSession:
             raise RuntimeError("The local embedding server exited before it became ready.")
         with model.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
-        self.classifier_ready = self._supports_thinking_classifier(digest, extra)
+        self.classifier_ready = self._supports_classifiers(digest, extra)
         identity = ("passage-v2", digest, _vector_options(extra))
         self._vector_model = hashlib.sha256(repr(identity).encode()).hexdigest()
         if self._on_state_changed:
             self._on_state_changed(self)
 
     @staticmethod
-    def _supports_thinking_classifier(digest, args):
-        if EMBEDDING_QUERY_INSTRUCTION != thinking_classifier.QUERY_INSTRUCTION:
+    def _supports_classifiers(digest, args):
+        if EMBEDDING_QUERY_INSTRUCTION != trained_classifiers.QUERY_INSTRUCTION:
             return False
         for index, arg in enumerate(args):
             flag, equals, value = arg.partition("=")
@@ -320,7 +331,7 @@ class _EmbeddingSession:
                 pooling = [value] if equals else args[index + 1 : index + 2]
                 if pooling != ["last"]:
                     return False
-        return digest == thinking_classifier.MODEL_SHA256
+        return digest == trained_classifiers.MODEL_SHA256
 
     def _request(self, endpoint, payload=None, *, timeout):
         if self._stopped.is_set():

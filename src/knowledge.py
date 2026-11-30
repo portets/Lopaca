@@ -1320,13 +1320,16 @@ class KnowledgeLibrary:
 
     def context(
         self, query, settings, expand=None, previous_queries=(), memory_rows=(), *, denoise=None,
-        embed_query=None,
+        embed_query=None, skip_search=None,
     ):
         with self.lock:
             stores = self._active()
             if not stores:
                 return ""
-            query = _retrieval_query(query, previous_queries)
+            search_query = _retrieval_query(query, previous_queries)
+            if skip_search and search_query == query and skip_search(query):
+                return ""
+            query = search_query
             compact = {
                 store for store in stores if embed_query and store.compact_vector_state()
             }

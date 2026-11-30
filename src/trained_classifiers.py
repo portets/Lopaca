@@ -1,4 +1,4 @@
-"""Selective Auto thinking classifier for Qwen 3 Embedding 0.6B FP16."""
+"""Auto thinking and knowledge retrieval classifiers for Qwen 3 Embedding 0.6B FP16."""
 
 import base64
 import math
@@ -11,17 +11,17 @@ MODEL_SIZE = 1_197_629_632
 MODEL_SHA256 = "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340"
 _DIMENSIONS = 256
 _LABELS = ("none", "low", "medium", "high", "dubious")
-# Higher margins protect tasks where choosing too little or too much reasoning is costly.
+# Keep the score floor for no reasoning and a high margin for the highest effort.
 _THRESHOLDS = {
-    "none": (0.30, 0.10),
-    "low": (0.30, 0.18),
-    "medium": (0.38, 0.14),
-    "high": (0.48, 0.285),
+    "none": (0.30, 0.06),
+    "low": (0.23, 0.07),
+    "medium": (0.29, 0.075),
+    "high": (0.40, 0.22),
 }
 _EFFORT_REQUEST = re.compile(
     r"\b(?:reasoning|thinking|effort|xhigh|budget|chain of thought|"
     r"think (?:(?:really|very|extremely) )?(?:hard|deeply)|"
-    r"use (?:none|low|medium|high)(?=\s+(?:for|on|as|when)|[.!?,:]|$)|next level up)\b",
+    r"use (?:none|low|medium|high)(?=\s+(?:for|on|as|when|to)\b|[.!?,:]|$)|next level up)\b",
     re.IGNORECASE,
 )
 
@@ -110,7 +110,7 @@ _WEIGHTS = (
 )
 
 
-def eligible_prompt(prompt):
+def eligible_thinking_prompt(prompt):
     """Leave long tasks and explicit effort overrides to the normal Auto selector."""
     return bool(prompt.strip() and len(prompt) <= 320 and not _EFFORT_REQUEST.search(prompt))
 
@@ -121,7 +121,7 @@ def _weight_rows():
     return tuple(struct.iter_unpack(f"<{_DIMENSIONS}f", weights))
 
 
-def classify(vector):
+def classify_thinking(vector):
     """Return a confident fast label, or None to let the chat model decide."""
     if len(vector) != _DIMENSIONS:
         return None
@@ -137,3 +137,62 @@ def classify(vector):
         if score >= minimum and score - runner_up >= margin:
             return label
     return None
+
+
+# A positive score predicts a self-contained turn. Explicit or ambiguous information
+# requests still search, including fact checks tucked inside a rewrite.
+_KNOWLEDGE_NEEDED = re.compile(
+    r"^\s*(?:what|why|how|who|when|where|which|whose|and\b|the other\b)\b"
+    r"|\b(?:cit(?:e|ation|ations)|sources?|look\s+up|fact[ -]?check|cross[ -]?check|"
+    r"verify|verified|confirm|substantiate|whether|factually|factual|accurat(?:e|ely|cy)|"
+    r"truth|true|evidence|checks?\s+out)\b"
+    r"|\b(?:and|then|but|also|plus)\s+(?:what|which|who|when|why|where|how|was|is|did|does|"
+    r"explain|check|compare|identify|find|look|tell|give)\b"
+    r"|[.!?;]\s*(?:and|also|before i go|what|how|which|who|where|when|why)\b"
+    r"|\b(?=[a-z0-9]+\b)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*[0-9])[a-z0-9]+\b",
+    re.IGNORECASE,
+)
+# The linear weights use the same normalized 256-dimensional query vectors as Auto.
+_KNOWLEDGE_BIAS = 0.447312065648
+_KNOWLEDGE_THRESHOLD = 0.52
+_KNOWLEDGE_WEIGHTS = (
+    "7RNPvRa4kr6Sbqq7TfnRvqGnlL0Od1y+NE3zPLJayjz8gog9l6skPtke4DwyAOo9Or95PWczALueH1q8ntybvlrL"
+    "U71rAza9Pd8KP1H/Kr6reYs999O+vW7yEb435ja9FJGMvrcA6j1xfmG8bukpPmUFTz6ssjO+Co4Yvl76tb4YvAI9"
+    "SZ5LPqAbAT2nySk7xnAUvSkxa77dZ9W9XEUePqWQ+rxGzzA+fUOcPlpOZb2kivi9KrItPoF4mD0aBBO+ZZGDPbT/"
+    "qDzXSAE+Or39vbM+wT1lvYo8nyB5PQHVv7y/eY09LrYwvqW17z3c8489ppq2vkJPFL7ObTi9uvT1vaJG9z11AUY+"
+    "ec+QvbgAbD7MGoe+WpLUvR0Hzrw1aXi9CzwNvqgDjLxK3wG9Z4PLPWwfDr42GTw+GXk/Pdh5Kb1X3au9vmIVvs40"
+    "nL1WNaW8TFo3Pb4f4rz5926+MuZ+vML5Rz1VZ7m99EiMvTziaD07l8i9SPADPgv/FT4Yi169/BObPX/6zLwmbKe9"
+    "3x3tPZnw+DtM4dG9NITSPRfxAz7hQYy98Jbzu20Z1L3n5AI+KLrsPF6gzz2aIzo9/RLUPE+GXD2xTiw+JVo3vUwT"
+    "A74d56Y9Hw3Bu5YSND0LY8Q7BqAfPq6wa75kYHu7hTQqPA0LRT2YDe08NzIJPJKjsLqDaLc5VgsJvsHTGL0Hdmu9"
+    "eliOvZ44Er4X6kE980PVvVej7bwG23q7n5DBPc18DjxLlBG98e28PVzJlTs4QF69C42sPBrfdT2/kSS+DzscPrHL"
+    "rLwD1Sg+nJ88O8W1Jj6QcKI9Le5/vSIefD2+yMu8pVDvvPcO27s6DCs+N8sAvshyaLyJCYa9hoAsPYsTCL7m2mY9"
+    "cLxTvQz86bzhRj69il15vmYqGj2fkDu9DHiJvfGyObyeXkg91JpRPQ1U97zeyIi9YBPaPXblmL2Uih4++1qrvX/j"
+    "CT0q6ms9Hv4Jvkgjijs8Lik+YxlwPHoWRbyrCwm+Xe2CO/ObAb5LzlQ9kWrSvZEf8Tyb28M7uSgcvrqWmj0aoPy9"
+    "myMmPnjCSzt+07M7ej7GvqSSPz74PQA+aHoTvuQz5b3kllU+bbDru0OcuDyJE2y9vCC5PR2a2T1o0+c7Q0HRvALV"
+    "1j1kvAo+ewMIPegEVry0BzE9gnsjPRqUAD7+xK+8ou+AveRfErtrLLu9nrfOPdSocz2P0CW+IIM0PsEQvDt8IAk9"
+    "ZwzbPexGPz6yCq48DbaRPbtppD1cr7C9E3AcvgAs670qM9i8sRjDPTeulT09nJI9IMIqProVDr7uy8k9Tug9vA+g"
+    "Mj7vWzW98TbFPf6gYT7M1x0+lcqJPaBqPj7KSw+9KtO1PQ=="
+)
+
+
+def eligible_knowledge_prompt(prompt):
+    """Only simple, self-contained turns can skip the automatic knowledge lookup."""
+    return (
+        bool(prompt.strip())
+        and len(prompt) <= 320
+        and not re.search(r"[?\uff1f\u061f]", prompt)
+        and not (len(prompt.split()) <= 6 and any(char.isdigit() for char in prompt))
+        and not _KNOWLEDGE_NEEDED.search(prompt)
+    )
+
+
+@cache
+def _knowledge_weights():
+    return struct.unpack(f"<{_DIMENSIONS}f", base64.b64decode(_KNOWLEDGE_WEIGHTS))
+
+
+def skip_knowledge(vector):
+    return (
+        len(vector) == _DIMENSIONS
+        and math.sumprod(vector, _knowledge_weights()) + _KNOWLEDGE_BIAS >= _KNOWLEDGE_THRESHOLD
+    )
