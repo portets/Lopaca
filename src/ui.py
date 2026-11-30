@@ -435,6 +435,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
 }
 .code-block {
     font-family: monospace;
+    font-size: 0.94em;
     line-height: 1.16em;
 }
 .markdown-table {
@@ -4970,6 +4971,11 @@ class ChatWindow(Adw.ApplicationWindow):
             "commands", "Running command" if self._running_commands else "", 15,
         )
 
+    def append_command_message(self, text):
+        wrapper = self.append_message("assistant", text)
+        self.scroll_bottom(force=True)
+        return wrapper
+
     def _remove_command_close_prompt(self, stop):
         prompt = self._command_close_prompts.pop(stop, None)
         if prompt and prompt[1] is not None:
@@ -5009,7 +5015,7 @@ class ChatWindow(Adw.ApplicationWindow):
     def offer_close_command(self, key, stop):
         row = None
         if self.chat["id"] == key[0]:
-            wrapper = self.append_message("assistant", "Errors reported, close program?")
+            wrapper = self.append_command_message("Errors reported, close program?")
             row = wrapper.message_row
             close = Gtk.Button(label="Close", halign=Gtk.Align.START)
 
@@ -5020,7 +5026,6 @@ class ChatWindow(Adw.ApplicationWindow):
 
             close.connect("clicked", requested)
             wrapper.append(close)
-            self.scroll_bottom()
         self._command_close_prompts[stop] = key, row
         return False
 
@@ -5034,11 +5039,10 @@ class ChatWindow(Adw.ApplicationWindow):
         if self.chat["id"] != chat_id:
             self.notify(f"{message} {diagnostics}".strip())
             return False
-        wrapper = self.append_message("assistant", message)
+        wrapper = self.append_command_message(message)
         if diagnostics:
             append_code_block(wrapper, diagnostics)
             wrapper.message_row.message_text = f"{message}\n\n{diagnostics}"
-        self.scroll_bottom()
         return False
 
 

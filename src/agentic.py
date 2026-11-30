@@ -191,8 +191,9 @@ FILE_TOOLS = [
 
 CREATE_FILE_TOOL = _tool(
     "create_file",
-    "Save a UTF-8 text file under this chat's projects/ folder when the user asks you "
-    "to create or edit a file. Provide the entire file content. A path may start with "
+    "Save a UTF-8 text file under this chat's projects/ folder. Use it for requested "
+    "files, edits, and runnable programs, even when the user does not specify a filename. "
+    "Provide the entire file content. A path may start with "
     "projects/ or be relative to it. If it already exists, choose another name or explicitly "
     "set replace=true to replace it and keep a backup. This tool cannot execute files.",
     {
@@ -624,17 +625,23 @@ CODING_INSTRUCTION = (
 )
 
 PROJECT_WRITE_INSTRUCTION = (
-    "\nUse create_file for requested file writes. Provide the full text and use replace only "
-    "when updating the intended existing file. Use separate approval commands for execution."
+    "\nWhen asked to make a runnable program, script, or file, save it now with create_file. "
+    "Choose a sensible filename if the user leaves it open. The request already authorizes "
+    "this project write; do not end with a code block or an offer to save it later. For "
+    "requested edits, read the existing file as needed and pass the full updated text with "
+    "replace=true. If the user only asks for an explanation or an illustrative snippet, "
+    "answer in chat. Put any run command in a separate approval block after saving."
 )
 
 LEGACY_FILE_WRITE_INSTRUCTION = (
-    "\nWhen the user asks for a project file or a runnable program that needs a new file, "
-    "provide a file-write button by putting the full contents in a standalone fenced bash block. "
+    "\nWhen asked to make or edit a project file, script, or runnable program, provide "
+    "the file-write button in this reply. Choose a sensible filename if the user leaves it open. "
+    "Put the complete contents in a standalone fenced bash block. "
     "Use this form: cat > 'example.py' <<'EOF', then the file contents on the following lines, "
     "then EOF alone on its own line. The path is relative to this chat's projects/ folder. "
     "Put any run command in a second fenced bash block after the file-write block. "
-    "Do not tell the user to copy and paste the code into a file."
+    "Do not ask whether to provide the button or tell the user to copy and paste the code. "
+    "For an explanation or illustrative snippet, answer in chat."
 )
 
 
@@ -1011,25 +1018,42 @@ def command_needs_terminal(args, cwd=None):
     if not args:
         return False
     executable = Path(args[0]).name.lower()
-    if executable in {"sudo", "doas", "su"}:
-        return True
-    if executable not in {"python", "python3", "pypy", "pypy3"}:
+    if executable in {"xdg-open", "xdg-email", "gtk-launch"}:
         return False
-    for arg in args[1:]:
-        if arg.startswith("-"):
+    if executable == "gio" and len(args) > 1 and args[1] in {"open", "launch"}:
+        return False
+    if not re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?)?", executable):
+        return True
+    for index, arg in enumerate(args[1:], 1):
+        if arg.startswith(("-c", "-m")) or arg == "-":
+            break
+        if arg == "--" and index + 1 < len(args):
+            arg = args[index + 1]
+        elif arg.startswith("-"):
             continue
+        script_path = Path(cwd or ".") / Path(arg)
+        if not script_path.is_file():
+            break
         try:
-            # Match command preparation: an unresolved ~user may be a literal directory.
-            script_path = Path(os.path.expanduser(arg))  # noqa: PTH111
-            if not script_path.is_absolute() and cwd is not None:
-                script_path = Path(cwd) / script_path
-            text = script_path.read_text(encoding="utf-8", errors="replace")
-            return bool(
-                re.search(r"\binput\s*\(|\bgetpass\s*\(|\bcurses\b|\btty\.setraw\s*\(", text)
-            )
-        except OSError:
-            return False
-    return False
+            source = ast.parse(script_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError):
+            break
+        gui_modules = {"tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "wx"}
+        gtk_modules = {"gi.repository.Gtk", "gi.repository.Adw"}
+        for node in ast.walk(source):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "gi.repository":
+                    if any(alias.name in {"Gtk", "Adw"} for alias in node.names):
+                        return False
+                elif node.module in gtk_modules or node.module.split(".")[0] in gui_modules:
+                    return False
+            elif isinstance(node, ast.Import) and any(
+                alias.name in gtk_modules or alias.name.split(".")[0] in gui_modules
+                for alias in node.names
+            ):
+                return False
+        break
+    return True
 
 
 def workspace_command(command, cwd):

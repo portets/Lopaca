@@ -3024,8 +3024,7 @@ class ChatController:
         if not cwd.is_dir() or self.get_chat_settings(chat_id)["allow_project_writes"] is True:
             return
         try:
-            self.view.append_message(
-                "assistant",
+            self.view.append_command_message(
                 f"Created `{write_file(path, contents, cwd)}`.",
             )
         except (OSError, ValueError) as exc:
