@@ -289,6 +289,30 @@ DELETE_FILES_TOOL = _tool(
     ["paths"],
 )
 
+MOVE_FILES_TOOL = _tool(
+    "move_files",
+    "Move files or folders within this chat's projects/ folder. For each item, give "
+    "its source path and full destination path, including its new name if it changes. "
+    "The destination must be unused and its parent folder must already exist. Backup "
+    "histories follow moved files. Reports success or failure for each item.",
+    {
+        "moves": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string"},
+                    "destination": {"type": "string"},
+                },
+                "required": ["source", "destination"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    ["moves"],
+)
+
 REVERT_FILE_TOOL = _tool(
     "revert_file_from_backup",
     "Restore an original projects/ file from one of its own backups. Use list_backups_for_file "
@@ -303,7 +327,8 @@ REVERT_FILE_TOOL = _tool(
 )
 
 PROJECT_WRITE_TOOLS = (
-    CREATE_FILE_TOOL, EDIT_FILE_TOOL, COPY_FILES_TOOL, DELETE_FILES_TOOL, REVERT_FILE_TOOL,
+    CREATE_FILE_TOOL, EDIT_FILE_TOOL, COPY_FILES_TOOL, MOVE_FILES_TOOL, DELETE_FILES_TOOL,
+    REVERT_FILE_TOOL,
 )
 PROJECT_WRITE_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in PROJECT_WRITE_TOOLS)
 
@@ -908,6 +933,32 @@ class ChatFiles:
         if not isinstance(new_name, str) or _relative_file(new_name).name != new_name:
             raise ValueError("Use a new name without directory components.")
         target = self._project_path(str(relative.with_name(new_name)))
+        result = self._move_project_entry(relative, target)
+        if result["status"] == "moved":
+            result["status"] = "renamed"
+        return result
+
+    def move_files(self, moves):
+        if not isinstance(moves, list) or not moves:
+            raise ValueError("Provide a non-empty moves array.")
+        results = []
+        for item in moves:
+            if (
+                not isinstance(item, dict)
+                or item.keys() != {"source", "destination"}
+                or not all(isinstance(path, str) for path in item.values())
+            ):
+                results.append({"error": "Each move requires source and destination paths."})
+                continue
+            try:
+                source = self._project_path(item["source"])
+                target = self._project_path(item["destination"])
+                results.append(self._move_project_entry(source, target))
+            except (OSError, ValueError) as exc:
+                results.append({**item, "error": str(exc)})
+        return {"moves": results}
+
+    def _move_project_entry(self, relative, target):
         with (
             _PROJECT_WRITE_LOCK,
             _open_directory(self.chat_folder, ("projects",)) as projects,
@@ -917,9 +968,12 @@ class ChatFiles:
             info = os.stat(relative.name, dir_fd=fd, follow_symlinks=False)
             folder = stat.S_ISDIR(info.st_mode)
             if not folder and not stat.S_ISREG(info.st_mode):
-                raise ValueError("Only regular files and folders can be renamed.")
+                raise ValueError("Only regular files and folders can be moved or renamed.")
             if target == relative:
                 return {"path": f"projects/{relative}", "status": "unchanged"}
+            if folder and target.is_relative_to(relative):
+                raise ValueError("Choose a destination outside the source folder.")
+            target_fd = stack.enter_context(_open_directory(projects, target.parts[:-1]))
             moves = []
             revisions = None
             with suppress(FileNotFoundError):
@@ -931,19 +985,22 @@ class ChatFiles:
                 for before, after in moves:
                     _rename_to_unused(revisions, before, revisions, after, folder=True)
                     completed.append((before, after))
-                _rename_to_unused(fd, relative.name, fd, target.name, folder=folder)
+                _rename_to_unused(fd, relative.name, target_fd, target.name, folder=folder)
             except OSError:
                 for before, after in reversed(completed):
                     _rename_to_unused(revisions, after, revisions, before, folder=True)
                 raise
+            from_copied_folder = not self._copied_project_dirs.isdisjoint(relative.parents)
             for tracked in (
                 self._written_projects, self._rollback_backups, self._copied_project_dirs
             ):
                 moved = [path for path in tracked if path.is_relative_to(relative)]
                 tracked.difference_update(moved)
                 tracked.update(target / path.relative_to(relative) for path in moved)
+            if from_copied_folder:
+                (self._copied_project_dirs if folder else self._written_projects).add(target)
         return {"previous_path": f"projects/{relative}", "path": f"projects/{target}",
-                "status": "renamed"}
+                "status": "moved"}
 
     def _backup_renames(self, revisions, directory, relative, target, folder):
         with os.scandir(revisions) as entries:
@@ -1118,6 +1175,7 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False):
                 create_file=files.create_file,
                 edit_file=files.edit_file,
                 copy_files=files.copy_files,
+                move_files=files.move_files,
                 delete_files=files.delete_files,
                 revert_file_from_backup=files.revert_file_from_backup,
             )
@@ -1154,6 +1212,7 @@ PROJECT_WRITE_INSTRUCTION = (
     "this project write. For "
     "requested edits, read the file as needed and use edit_file for targeted changes. "
     "Use edit_file with new_name to rename a project file or folder in place. "
+    "Use move_files to relocate files or folders within projects without breaking their backups. "
     "Use copy_files to bring documents or dependencies into projects, create_file with "
     "replace=true for a full rewrite, and revert_file_from_backup to restore a verified backup. "
     "Use delete_files only when asked to remove project files or folders. "
