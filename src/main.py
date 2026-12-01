@@ -1842,6 +1842,14 @@ class ChatController:
 
     def _monitor_connection(self):
         while True:
+            chat = self.chat
+            if chat and not self.external_model_server:
+                chat_id = chat["id"]
+                if (
+                    self.store.load_settings(chat_id).get("vision_needed") is not True
+                    and ChatFiles(self.store.folder(chat_id)).has_images()
+                ):
+                    self.view.dispatch(self._preload_chat_vision, chat_id)
             with suppress(OSError):
                 for folder in self.store.root.iterdir():
                     self.document_indexer.schedule(folder / "documents")
@@ -1991,6 +1999,7 @@ class ChatController:
             self._drafts[self.chat["id"]] = self.view.prompt_text(strip=False)
         self.chat = self.store.load(chat_id, recent_only=True)
         self.store.projects(chat_id).mkdir(exist_ok=True)
+        self._connection_wakeup.set()
         self._apply_chat_settings()
         self.view.update_thinking_options()
         self.view.show_chat(self.chat, self.store.folder(chat_id))
@@ -2210,6 +2219,8 @@ class ChatController:
             self._document_imports.pop(chat_id, None)
         if not self._document_imports:
             self.view.set_background_activity("document_import", "", 15)
+        if any(image_mime_type(path) for path in ready.result()):
+            self._remember_chat_vision(chat_id)
         self._drain_messages()
         return False
 
@@ -2555,9 +2566,16 @@ class ChatController:
         ]
 
     def _remember_chat_vision(self, chat_id):
+        if not self.store.folder(chat_id).is_dir():
+            return
         settings = self.store.load_settings(chat_id)
         if settings.get("vision_needed") is not True:
             self.store.save_settings(chat_id, {**settings, "vision_needed": True})
+
+    def _preload_chat_vision(self, chat_id):
+        self._remember_chat_vision(chat_id)
+        if chat_id == self._next_model_chat():
+            self._drain_messages()
 
     def _sync_chat_vision(self, chat_id):
         running = self.model_server.running_config

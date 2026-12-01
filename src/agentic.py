@@ -370,9 +370,9 @@ PROJECT_WRITE_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in PROJEC
 # Lopaca supplies the image bytes as a multimodal tool result.
 VIEW_IMAGE_TOOL = _tool(
     "view_image",
-    "Inspect an image in this chat's documents/ folder. Use when you need to see an "
+    "Inspect an image in this chat's documents/ or projects/ folder. Use when you need to see an "
     "earlier attachment again or inspect an image that was not included in the current input.",
-    {"path": {"type": "string", "description": "Chat-relative path starting with documents/."}},
+    {"path": {"type": "string", "description": "Path starting with documents/ or projects/."}},
     ["path"],
 )
 
@@ -744,12 +744,21 @@ class ChatFiles:
             name: DocumentFiles(self.chat_folder / name) for name in ("projects", "documents")
         }
 
+    def has_images(self):
+        return any(
+            "image" in _available_file_types(files.root, images=True, exclude=exclude)
+            for files, exclude in (
+                (self.roots["documents"], ()),
+                (self.roots["projects"], ("backups", ".venv")),
+            )
+        )
+
     def available_tools(self, *, vision, pdf_pages, project_writes, knowledge, archive):
         documents = _available_file_types(
             self.roots["documents"].root, images=vision, pdf=pdf_pages,
         )
         project_root = self.roots["projects"].root
-        projects = _available_file_types(project_root, exclude=("backups",))
+        projects = _available_file_types(project_root, images=vision, exclude=("backups",))
         backups = not project_root.is_symlink() and _has_backups(project_root / "backups")
         local = documents | projects
         files = "file" in local or backups
@@ -762,7 +771,7 @@ class ChatFiles:
             names.add("review_file")
         if backups:
             names.add("list_backups_for_file")
-        if vision and "image" in documents:
+        if vision and "image" in local:
             names.add("view_image")
         if pdf_pages and "pdf" in documents:
             names.add("view_pdf_page")
@@ -784,9 +793,10 @@ class ChatFiles:
         )
 
     def view_image(self, path):
-        if not isinstance(path, str) or not path.startswith("documents/"):
-            raise ValueError("Use an image path starting with documents/.")
-        mime, data = self.roots["documents"].image(path.removeprefix("documents/"))
+        if not isinstance(path, str) or not path.startswith(("documents/", "projects/")):
+            raise ValueError("Use an image path starting with documents/ or projects/.")
+        root, relative = self._local_path(path)
+        mime, data = self.roots[root].image(relative)
         return (
             (mime, data) if mime in NATIVE_IMAGE_MIMES else ("image/png", image_to_png(mime, data))
         )
