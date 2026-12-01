@@ -78,7 +78,7 @@ def read_image(stream, mime):
     return data
 
 
-def decode_image(mime, data, bounds=None):
+def decode_image(mime, data, bounds=None, *, upscale=False):
     pixbuf, glib = _pixbuf_libraries()
     try:
         loader = pixbuf.PixbufLoader.new_with_mime_type(mime) if mime else pixbuf.PixbufLoader.new()
@@ -86,7 +86,7 @@ def decode_image(mime, data, bounds=None):
             loader.connect(
                 "size-prepared",
                 lambda decoder, width, height: decoder.set_size(
-                    *fit_image_size(width, height, bounds)
+                    *fit_image_size(width, height, bounds, upscale=upscale)
                 ),
             )
         try:
@@ -100,8 +100,10 @@ def decode_image(mime, data, bounds=None):
         raise ValueError(f"Could not decode image: {exc}") from exc
 
 
-def fit_image_size(width, height, bounds):
-    scale = min(1, bounds[0] / width, bounds[1] / height)
+def fit_image_size(width, height, bounds, *, upscale=False):
+    scale = min(bounds[0] / width, bounds[1] / height)
+    if not upscale:
+        scale = min(1, scale)
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 

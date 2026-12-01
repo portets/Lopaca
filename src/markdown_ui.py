@@ -22,6 +22,7 @@ _image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-image
 _web_image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-image")
 _REPLY_IMAGE_SIZE = (256, 512)
 _EXPANDED_IMAGE_SIZE = (512, 1024)
+_SMALL_IMAGE_EDGE = 64
 
 CODE_BLOCK_PATTERN = re.compile(
     r"^ {0,3}(`{3,}|~{3,})([^\n]*)\n(.*?)^ {0,3}\1[ \t]*(?=\n|$)",
@@ -56,9 +57,9 @@ def image_spans(text, *, streaming=False):
             yield match.start(), match.end(), (source, alt)
 
 
-def _decode_picture(read_image, bounds):
+def _decode_picture(read_image, bounds, *, upscale=False):
     mime, data = read_image()
-    return decode_image(mime, data, bounds)
+    return decode_image(mime, data, bounds, upscale=upscale)
 
 
 def _show_picture_when_mapped(widget, request, loaded, failed):
@@ -92,7 +93,10 @@ def _show_picture_when_mapped(widget, request, loaded, failed):
 def load_picture(widget, read_image, bounds, loaded, failed):
     """Read and decode a thumbnail off the GTK thread when its widget maps."""
     _show_picture_when_mapped(
-        widget, lambda: _image_loader.submit(_decode_picture, read_image, bounds), loaded, failed
+        widget,
+        lambda: _image_loader.submit(_decode_picture, read_image, bounds, upscale=True),
+        loaded,
+        failed,
     )
 
 
@@ -151,17 +155,25 @@ class MarkdownImage(Gtk.Button):
         def loaded(pixbuf):
             if self.get_child() is not status:
                 return
-            full = Gdk.Texture.new_for_pixbuf(pixbuf)
-            original_size = full.get_width(), full.get_height()
-            size = fit_image_size(*original_size, _REPLY_IMAGE_SIZE)
-            can_zoom = size != original_size
-            preview = (
-                Gdk.Texture.new_for_pixbuf(
-                    pixbuf.scale_simple(*size, GdkPixbuf.InterpType.BILINEAR)
+            original_size = pixbuf.get_width(), pixbuf.get_height()
+            if max(original_size) < _SMALL_IMAGE_EDGE:
+                size = fit_image_size(*original_size, (_SMALL_IMAGE_EDGE,) * 2, upscale=True)
+                expanded_size = fit_image_size(
+                    *original_size, (_SMALL_IMAGE_EDGE * 2,) * 2, upscale=True,
                 )
-                if can_zoom
-                else full
-            )
+            else:
+                size = fit_image_size(*original_size, _REPLY_IMAGE_SIZE)
+                expanded_size = original_size
+
+            def texture(dimensions):
+                source = pixbuf
+                if dimensions != original_size:
+                    source = pixbuf.scale_simple(*dimensions, GdkPixbuf.InterpType.BILINEAR)
+                return Gdk.Texture.new_for_pixbuf(source)
+
+            can_zoom = size != expanded_size
+            preview = texture(size)
+            full = texture(expanded_size) if can_zoom else preview
             picture = Gtk.Picture(
                 paintable=preview,
                 content_fit=Gtk.ContentFit.SCALE_DOWN,

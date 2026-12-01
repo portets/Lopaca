@@ -2537,7 +2537,9 @@ class ChatWindow(Adw.ApplicationWindow):
                 orientation=Gtk.Orientation.VERTICAL, css_classes=["message-attachment-content"]
             )
             content.append(header)
-            thumbnails = Gtk.Box(css_classes=["message-attachment-content"])
+            thumbnails = Gtk.Box(
+                halign=Gtk.Align.CENTER, css_classes=["message-attachment-content"],
+            )
             folder = self.controller.store.documents(chat_id)
             for name in attachments:
                 thumbnails.append(self._attachment_thumbnail(folder, name))
@@ -2550,7 +2552,7 @@ class ChatWindow(Adw.ApplicationWindow):
     def _attachment_thumbnail(folder, name):
         size = ATTACHMENT_THUMBNAIL_SIZE
         picture = Gtk.Picture(
-            content_fit=Gtk.ContentFit.CONTAIN,
+            content_fit=Gtk.ContentFit.SCALE_DOWN,
             overflow=Gtk.Overflow.HIDDEN,
             halign=Gtk.Align.CENTER,
             valign=Gtk.Align.CENTER,
