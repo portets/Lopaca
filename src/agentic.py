@@ -17,7 +17,7 @@ import subprocess
 import sys
 import termios
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
@@ -174,7 +174,7 @@ FILE_TOOLS = [
         ["path"],
     ),
     _tool(
-        "list_file_backups",
+        "list_backups_for_file",
         "List available backups for an original projects/ path, newest first. Lopaca keeps "
         "only the eight most recent backups per file. Each entry has a permanent version "
         "name, saved time, and readable path. "
@@ -191,7 +191,7 @@ FILE_TOOLS = [
         "knowledge packs. Search all sources unless the request or a known path identifies "
         "one. Optional glob examples: **/*.py for all levels, documents/*.py for one level, "
         "knowledge/** for packs only. Empty query lists local paths; packs need a query. "
-        "Pass returned paths directly to read_file. Use list_file_backups for older "
+        "Pass returned paths directly to read_file. Use list_backups_for_file for older "
         "versions of a project file. No shell or regex.",
         {
             "query": {"type": "string"},
@@ -221,14 +221,19 @@ CREATE_FILE_TOOL = _tool(
 
 EDIT_FILE_TOOL = _tool(
     "edit_file",
-    "Edit a UTF-8 text file in this chat's projects/ folder. Pass old_text and new_text "
-    "for one replacement, or an edits array for a batch. Each old_text must match exactly "
+    "Edit or rename one file in this chat's projects/ folder, or rename one folder. "
+    "Files and folders can be renamed at any depth in projects/, except in backups/. "
+    "Pass new_name as a basename. Existing destinations are protected, and Lopaca "
+    "renames the backup history folder to match the new file path. "
+    "To edit text, pass old_text and new_text for one replacement or edits for a batch. "
+    "Each old_text must match exactly "
     "once in the original file. A batch is saved only if all matches are unique and do "
     "not overlap. Include surrounding text if a match is ambiguous. "
     "To insert text, include the anchor in both strings. To delete text, use empty new_text. "
     "This tool cannot execute files.",
     {
         "path": {"type": "string"},
+        "new_name": {"type": "string"},
         "old_text": {"type": "string"},
         "new_text": {"type": "string"},
         "edits": {
@@ -273,9 +278,20 @@ COPY_FILES_TOOL = _tool(
     ["copies"],
 )
 
+DELETE_FILES_TOOL = _tool(
+    "delete_files",
+    "Delete files or folders from this chat's projects/ folder only when the user asks "
+    "to remove them. Folders are deleted recursively. Each file is backed up before "
+    "removal and can be found later with list_backups_for_file using its original path. "
+    "The backups/ folder, symbolic links and special files are protected. "
+    "Reports success or failure for each path.",
+    {"paths": {"type": "array", "minItems": 1, "items": {"type": "string"}}},
+    ["paths"],
+)
+
 REVERT_FILE_TOOL = _tool(
     "revert_file_from_backup",
-    "Restore an original projects/ file from one of its own backups. Use list_file_backups "
+    "Restore an original projects/ file from one of its own backups. Use list_backups_for_file "
     "and read the selected backup path in this reply to verify it before restoring. "
     "Pass the original file path and copy the selected version name exactly as listed. "
     "If a known run command applies, repeat it in a fenced bash block in the final reply.",
@@ -286,7 +302,9 @@ REVERT_FILE_TOOL = _tool(
     ["path", "version"],
 )
 
-PROJECT_WRITE_TOOLS = (CREATE_FILE_TOOL, EDIT_FILE_TOOL, COPY_FILES_TOOL, REVERT_FILE_TOOL)
+PROJECT_WRITE_TOOLS = (
+    CREATE_FILE_TOOL, EDIT_FILE_TOOL, COPY_FILES_TOOL, DELETE_FILES_TOOL, REVERT_FILE_TOOL,
+)
 PROJECT_WRITE_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in PROJECT_WRITE_TOOLS)
 
 # Lopaca supplies the image bytes as a multimodal tool result.
@@ -359,6 +377,37 @@ def _staged_file(directory, write):
     finally:
         with suppress(FileNotFoundError):
             os.unlink(name, dir_fd=directory)
+
+
+def _rename_to_unused(source_fd, source, target_fd, target, *, folder):
+    """Reserve the destination so a rename cannot replace an existing entry."""
+    if folder:
+        os.mkdir(target, dir_fd=target_fd)
+    else:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=target_fd)
+        os.close(fd)
+    try:
+        os.rename(source, target, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    except OSError:
+        with suppress(OSError):
+            if folder:
+                os.rmdir(target, dir_fd=target_fd)
+            else:
+                os.unlink(target, dir_fd=target_fd)
+        raise
+
+
+def _project_files(directory, parent, *, reject_special=False):
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            path = parent / entry.name
+            if entry.is_dir(follow_symlinks=False):
+                with _open_directory(directory, (entry.name,)) as child:
+                    yield from _project_files(child, path, reject_special=reject_special)
+            elif entry.is_file(follow_symlinks=False):
+                yield path
+            elif reject_special:
+                raise ValueError(f"Cannot back up a symlink or special file: projects/{path}")
 
 
 _PROJECT_WRITE_LOCK = Lock()
@@ -689,16 +738,7 @@ class ChatFiles:
                 with _open_directory(target_fd, (stage,)) as stage_fd:
                     folder = _copy_entry(source_fd, source_path.name, stage_fd, "copy")
                     if folder:
-                        # Reserve the name first so publishing cannot overwrite an existing folder.
-                        os.mkdir(target.name, dir_fd=target_fd)
-                        try:
-                            os.rename(
-                                "copy", target.name, src_dir_fd=stage_fd, dst_dir_fd=target_fd
-                            )
-                        except OSError:
-                            with suppress(OSError):
-                                os.rmdir(target.name, dir_fd=target_fd)
-                            raise
+                        _rename_to_unused(stage_fd, "copy", target_fd, target.name, folder=True)
                         self._copied_project_dirs.add(target)
                     else:
                         os.link("copy", target.name, src_dir_fd=stage_fd, dst_dir_fd=target_fd)
@@ -713,7 +753,80 @@ class ChatFiles:
         key = hashlib.sha256(str(relative).encode()).hexdigest()[:16]
         return f"{relative.name[:40]}-{key}"
 
-    def list_file_backups(self, path):
+    def delete_files(self, paths):
+        if not isinstance(paths, list) or not paths or not all(
+            isinstance(path, str) for path in paths
+        ):
+            raise ValueError("Provide a non-empty list of project paths to delete.")
+        results = []
+        for path in paths:
+            try:
+                relative = self._project_path(path)
+                count = self._delete_project_entry(relative)
+                results.append({
+                    "path": f"projects/{relative}", "status": "deleted", "files_backed_up": count,
+                })
+            except (OSError, ValueError, RecursionError) as exc:
+                results.append({"path": path, "error": str(exc)})
+        return {"deletions": results}
+
+    def _delete_project_entry(self, relative):
+        with (
+            _PROJECT_WRITE_LOCK,
+            _open_directory(self.chat_folder, ("projects", *relative.parts[:-1])) as fd,
+        ):
+            info = os.stat(relative.name, dir_fd=fd, follow_symlinks=False)
+            folder = stat.S_ISDIR(info.st_mode)
+            if not folder and not stat.S_ISREG(info.st_mode):
+                raise ValueError("Only regular files and folders can be deleted.")
+            stage = f".lopaca-{uuid4().hex}.tmp"
+            os.mkdir(stage, mode=0o700, dir_fd=fd)
+            recovery = f"projects/{relative.parent / stage / relative.name}"
+            try:
+                with _open_directory(fd, (stage,)) as held:
+                    # Isolate the selected entry so a later file at its original path is safe.
+                    os.rename(relative.name, relative.name, src_dir_fd=fd, dst_dir_fd=held)
+                    try:
+                        count = self._backup_deleted_files(held, relative, folder)
+                    except (OSError, ValueError, RecursionError):
+                        try:
+                            _rename_to_unused(held, relative.name, fd, relative.name, folder=folder)
+                        except OSError as exc:
+                            raise OSError(
+                                f"Deletion interrupted. Original kept at {recovery}."
+                            ) from exc
+                        raise
+                    try:
+                        if folder:
+                            shutil.rmtree(relative.name, dir_fd=held)
+                        else:
+                            os.unlink(relative.name, dir_fd=held)
+                    except (OSError, RecursionError) as exc:
+                        raise OSError(
+                            f"Deletion incomplete. Remaining data is at {recovery}."
+                        ) from exc
+            finally:
+                with suppress(OSError):
+                    os.rmdir(stage, dir_fd=fd)
+        return count
+
+    def _backup_deleted_files(self, held, relative, folder):
+        if not folder:
+            with _open_regular_file(held, relative.name) as (previous, info):
+                self._save_project_backup(relative, previous, info.st_size)
+            return 1
+        with _open_directory(held, (relative.name,)) as directory:
+            paths = list(_project_files(directory, relative, reject_special=True))
+            for path in paths:
+                entry = path.relative_to(relative)
+                with (
+                    _open_directory(directory, entry.parts[:-1]) as parent,
+                    _open_regular_file(parent, entry.name) as (previous, info),
+                ):
+                    self._save_project_backup(path, previous, info.st_size)
+        return len(paths)
+
+    def list_backups_for_file(self, path):
         if not isinstance(path, str):
             raise ValueError("Use the original project file path.")
         relative = self._project_path(path)
@@ -740,7 +853,7 @@ class ChatFiles:
         if not isinstance(path, str):
             raise ValueError("Use the original project file path.")
         if not isinstance(version, str) or not _BACKUP_VERSION.fullmatch(version):
-            raise ValueError("Choose a version from list_file_backups.")
+            raise ValueError("Choose a version from list_backups_for_file.")
         relative = self._project_path(path)
         backup = self._project_backup_folder(relative)
         with (
@@ -762,14 +875,18 @@ class ChatFiles:
                     )
         return {"path": f"projects/{relative}", "status": "restored"}
 
-    def edit_file(self, path, old_text=None, new_text=None, *, edits=None):
+    def edit_file(self, path, old_text=None, new_text=None, *, edits=None, new_name=None):
         if not isinstance(path, str):
             raise ValueError("Use a string for path.")
+        relative = self._project_path(path)
+        if new_name is not None:
+            if edits is not None or old_text is not None or new_text is not None:
+                raise ValueError("Rename and text edits require separate calls.")
+            return self._rename_project_entry(relative, new_name)
         if edits is None:
             edits = [{"old_text": old_text, "new_text": new_text}]
         elif not (isinstance(edits, list) and edits and old_text is None and new_text is None):
             raise ValueError("Use a non-empty edits array or one old_text/new_text pair.")
-        relative = self._project_path(path)
         result = {"path": f"projects/{relative}"}
         with (
             _PROJECT_WRITE_LOCK,
@@ -786,6 +903,69 @@ class ChatFiles:
             with _staged_file(fd, lambda stream: stream.write(updated.encode("utf-8"))) as staged:
                 self._replace_project_file(relative, fd, staged, previous, info)
         return {**result, "status": "saved"}
+
+    def _rename_project_entry(self, relative, new_name):
+        if not isinstance(new_name, str) or _relative_file(new_name).name != new_name:
+            raise ValueError("Use a new name without directory components.")
+        target = self._project_path(str(relative.with_name(new_name)))
+        with (
+            _PROJECT_WRITE_LOCK,
+            _open_directory(self.chat_folder, ("projects",)) as projects,
+            _open_directory(projects, relative.parts[:-1]) as fd,
+            ExitStack() as stack,
+        ):
+            info = os.stat(relative.name, dir_fd=fd, follow_symlinks=False)
+            folder = stat.S_ISDIR(info.st_mode)
+            if not folder and not stat.S_ISREG(info.st_mode):
+                raise ValueError("Only regular files and folders can be renamed.")
+            if target == relative:
+                return {"path": f"projects/{relative}", "status": "unchanged"}
+            moves = []
+            revisions = None
+            with suppress(FileNotFoundError):
+                revisions = stack.enter_context(_open_directory(projects, ("backups",)))
+            if revisions is not None:
+                moves = self._backup_renames(revisions, fd, relative, target, folder)
+            completed = []
+            try:
+                for before, after in moves:
+                    _rename_to_unused(revisions, before, revisions, after, folder=True)
+                    completed.append((before, after))
+                _rename_to_unused(fd, relative.name, fd, target.name, folder=folder)
+            except OSError:
+                for before, after in reversed(completed):
+                    _rename_to_unused(revisions, after, revisions, before, folder=True)
+                raise
+            for tracked in (
+                self._written_projects, self._rollback_backups, self._copied_project_dirs
+            ):
+                moved = [path for path in tracked if path.is_relative_to(relative)]
+                tracked.difference_update(moved)
+                tracked.update(target / path.relative_to(relative) for path in moved)
+        return {"previous_path": f"projects/{relative}", "path": f"projects/{target}",
+                "status": "renamed"}
+
+    def _backup_renames(self, revisions, directory, relative, target, folder):
+        with os.scandir(revisions) as entries:
+            existing = {entry.name: entry.is_dir(follow_symlinks=False) for entry in entries}
+        if not existing:
+            return []
+        with ExitStack() as stack:
+            files = (relative,)
+            if folder:
+                child = stack.enter_context(_open_directory(directory, (relative.name,)))
+                files = _project_files(child, relative)
+            moves = []
+            for path in files:
+                before = self._project_backup_folder(path)
+                after = self._project_backup_folder(target / path.relative_to(relative))
+                if after in existing:
+                    raise FileExistsError("The new path already has a backup history.")
+                if before in existing:
+                    if not existing[before]:
+                        raise ValueError("Invalid backup history directory.")
+                    moves.append((before, after))
+            return moves
 
     def _replace_project_file(self, relative, fd, staged, previous, info, *, rollback=False):
         os.chmod(staged, info.st_mode & 0o777, dir_fd=fd)
@@ -930,7 +1110,7 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False):
         handlers.update(
             read_file=files.read_file,
             review_file=files.review_file,
-            list_file_backups=files.list_file_backups,
+            list_backups_for_file=files.list_backups_for_file,
             search_files=files.search_files,
         )
         if allow_project_writes:
@@ -938,6 +1118,7 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False):
                 create_file=files.create_file,
                 edit_file=files.edit_file,
                 copy_files=files.copy_files,
+                delete_files=files.delete_files,
                 revert_file_from_backup=files.revert_file_from_backup,
             )
     try:
@@ -972,10 +1153,12 @@ PROJECT_WRITE_INSTRUCTION = (
     "Choose a sensible filename if the user leaves it open. The request already authorizes "
     "this project write. For "
     "requested edits, read the file as needed and use edit_file for targeted changes. "
+    "Use edit_file with new_name to rename a project file or folder in place. "
     "Use copy_files to bring documents or dependencies into projects, create_file with "
     "replace=true for a full rewrite, and revert_file_from_backup to restore a verified backup. "
+    "Use delete_files only when asked to remove project files or folders. "
     "Lopaca automatically keeps restore points when existing project files are changed or "
-    "rolled back. Use list_file_backups to find a version when needed. "
+    "rolled back. Use list_backups_for_file to find a version when needed. "
     "After saving, confirm the path and briefly summarize the result. Show the file contents "
     "in chat only if the user asks to see them. Use ordinary Markdown in your reply "
     "without custom XML tags. "
