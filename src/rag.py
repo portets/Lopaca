@@ -588,6 +588,36 @@ def _ocr_pdf_pages(source, module, scanned_pages, pages, *, decrypted=None):
                 pages[index] = (document.pages[index].extract_text() or "").strip()
 
 
+def pdf_ocr_available():
+    return bool(shutil.which("tesseract") and importlib.util.find_spec("ocrmypdf")
+                and importlib.util.find_spec(DOCUMENT_LIBRARIES[".pdf"][0]))
+
+
+def read_pdf_page_text(source, number):
+    module = _optional_document_library(".pdf", *DOCUMENT_LIBRARIES[".pdf"])
+    try:
+        document = module.PdfReader(source)
+        if document.is_encrypted and not document.decrypt(""):
+            raise ValueError("This PDF requires a password to open.")
+        if type(number) is not int or not 1 <= number <= len(document.pages):
+            raise ValueError(f"Choose a PDF page between 1 and {len(document.pages)}.")
+        index = number - 1
+        text = (document.pages[index].extract_text() or "").strip()
+    except module.errors.PdfReadError as exc:
+        raise ValueError(f"Could not read PDF page {number}: {exc}") from exc
+    if text:
+        return text
+    if not pdf_ocr_available():
+        raise MissingDocumentDependencyError("Install OCRmyPDF and Tesseract to read PDF scans.")
+    pages = {}
+    try:
+        _ocr_pdf_pages(source, module, [index], pages,
+                       decrypted=document if document.is_encrypted else None)
+    except subprocess.SubprocessError as exc:
+        raise ValueError(f"Could not OCR PDF page {number}: {exc}") from exc
+    return pages[index]
+
+
 def _pdf_text(source, module, heading, *, validate_only, on_warning):
     if source.seek(0, io.SEEK_END) > PDF_SIZE_LIMIT:
         raise ValueError(f"PDF exceeds the {PDF_SIZE_LIMIT // (1024 * 1024)} MiB limit")

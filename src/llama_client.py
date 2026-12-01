@@ -31,6 +31,7 @@ from rag import (
     DOCUMENT_QUESTIONS_INSTRUCTION,
     QUERY_EXPANSION_GRAMMAR,
     QUERY_EXPANSION_INSTRUCTION,
+    MissingDocumentDependencyError,
     document_grammar,
     parse_document_questions,
 )
@@ -129,15 +130,28 @@ def _stream_packet(data):
     return chunk
 
 
-def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes=False):
-    tools = RUNTIME_TOOLS + FILE_TOOLS if files else RUNTIME_TOOLS
-    if files and project_writes:
-        tools = [*tools, *PROJECT_WRITE_TOOLS]
-    if files and vision:
-        tools = [*tools, VIEW_IMAGE_TOOL]
-    if files and pdf_pages:
-        tools = [*tools, VIEW_PDF_PAGE_TOOL]
-    return [*tools, VIEW_MEMORIES_TOOL] if memories else tools
+def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes=False,
+               knowledge=False, archive=False):
+    tools = [*RUNTIME_TOOLS]
+    if isinstance(files, ChatFiles):
+        names = files.available_tools(
+            vision=vision, pdf_pages=pdf_pages, project_writes=project_writes,
+            knowledge=knowledge, archive=archive,
+        )
+        schemas = (*FILE_TOOLS, *PROJECT_WRITE_TOOLS, VIEW_IMAGE_TOOL, VIEW_PDF_PAGE_TOOL)
+        tools.extend(tool for tool in schemas if tool["function"]["name"] in names)
+    elif files:
+        # Standalone callers without a chat folder can request the full schema set.
+        tools.extend(FILE_TOOLS)
+        if project_writes:
+            tools.extend(PROJECT_WRITE_TOOLS)
+        if vision:
+            tools.append(VIEW_IMAGE_TOOL)
+        if pdf_pages:
+            tools.append(VIEW_PDF_PAGE_TOOL)
+    if memories:
+        tools.append(VIEW_MEMORIES_TOOL)
+    return tools
 
 
 def _image_part(mime, data):
@@ -713,8 +727,12 @@ class LlamaClient:
         expand_context=False,
         image_paths=(),
         pdf_pages=False,
+        pdf_ocr=False,
+        knowledge_tools=False,
+        archive_tools=False,
         enable_pdf_vision=None,
         can_write_projects=None,
+        can_view_memories=None,
         on_tool_dependency=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
@@ -753,11 +771,20 @@ class LlamaClient:
             self._context_user_content = context_user_content
             self.trimmed_knowledge_context = None
             self._context_retry = self._context_expanding = expand_context
-            tools = chat_tools(
-                files=files is not None, memories=memory_view is not None, vision=vision,
-                pdf_pages=pdf_pages, project_writes=bool(can_write_projects),
-            )
-            self._context_tools = tools
+
+            def available_tools():
+                memories = bool(memory_view and (can_view_memories is None or can_view_memories()))
+                return chat_tools(
+                    files=files, vision=vision, pdf_pages=pdf_pages or pdf_ocr,
+                    memories=memories,
+                    project_writes=bool(can_write_projects and can_write_projects()),
+                    knowledge=knowledge_tools() if callable(knowledge_tools) else knowledge_tools,
+                    archive=archive_tools,
+                )
+
+            # Schema validation checks call shape. Dispatch separately enforces current access.
+            schemas = chat_tools(files=files is not None, memories=True, vision=True,
+                                 pdf_pages=True, project_writes=True)
             self.last_context_used = None
             answer, reasoning = "", ""
             continuations = 0
@@ -766,6 +793,7 @@ class LlamaClient:
             while turn <= self.settings.max_tool_rounds:
                 if stopped():
                     return answer, reasoning, None
+                self._context_tools = tools = available_tools()
                 prefix = answer
                 seed = secrets.randbelow(2**32 - 1)
                 if on_seed:
@@ -790,7 +818,7 @@ class LlamaClient:
                 reasoning += ("\n\n" if reasoning and thought else "") + thought
                 if malformed:
                     return answer, reasoning, error
-                if not error and not stopped() and not _valid_tool_calls(calls, tools):
+                if not error and not stopped() and not _valid_tool_calls(calls, schemas):
                     answer = memory_review(answer)[0].rstrip() + "\n\n" + _MALFORMED_TOOL_NOTE
                     on_answer(answer)
                     return answer, reasoning, None
@@ -852,7 +880,10 @@ class LlamaClient:
                         return answer, reasoning, None
                     tool_message = {"role": "tool", "tool_call_id": call["id"]}
                     name = call["function"]["name"]
-                    if (name == "view_image" and vision) or (name == "view_pdf_page" and pdf_pages):
+                    if files is not None and (
+                        (name == "view_image" and vision)
+                        or (name == "view_pdf_page" and (pdf_pages or pdf_ocr))
+                    ):
                         try:
                             arguments = json.loads(call["function"]["arguments"])
                             path = arguments["path"]
@@ -865,29 +896,36 @@ class LlamaClient:
                                     raise ValueError(
                                         "Choose a PDF path and a positive page number."
                                     )
-                                image = files.view_image(f"{path}#page={number}")
-                                if not vision:
+                                image = None
+                                if pdf_pages:
+                                    try:
+                                        image = files.view_image(f"{path}#page={number}")
+                                    except MissingPdfRendererError:
+                                        if not pdf_ocr:
+                                            raise
+                                if image and not vision:
                                     vision = bool(enable_pdf_vision and enable_pdf_vision())
-                                    if not vision:
-                                        raise ValueError(
-                                            "Vision could not be loaded for this model."
-                                        )
-                                    tools = chat_tools(
-                                        files=True, memories=memory_view is not None,
-                                        vision=True, pdf_pages=True,
-                                        project_writes=bool(can_write_projects),
-                                    )
-                                    self._context_tools = tools
-                                output = json.dumps({"path": path, "page": number})
+                                page = {"path": path, "page": number}
+                                if not image or not vision:
+                                    if not pdf_ocr:
+                                        raise ValueError("Vision could not be loaded.")
+                                    image = None
+                                    page["text"] = files.pdf_page_text(path, number)
+                                output = json.dumps(page)
                             else:
                                 image = files.view_image(path)
                                 output = json.dumps({"path": path})
-                            tool_message["image_parts"] = [_image_part(*image)]
+                            if image:
+                                tool_message["image_parts"] = [_image_part(*image)]
                         except (KeyError, OSError, ValueError, TypeError) as exc:
-                            if isinstance(exc, MissingPdfRendererError):
+                            if isinstance(
+                                exc, (MissingPdfRendererError, MissingDocumentDependencyError)
+                            ):
                                 warn_tool_dependency(str(exc))
-                            output = json.dumps({"error": f"Could not open image: {exc}"})
-                    elif name == "view_memories" and memory_view is not None:
+                            output = json.dumps({"error": f"Could not inspect file: {exc}"})
+                    elif name == "view_memories" and memory_view is not None and (
+                        can_view_memories is None or can_view_memories()
+                    ):
                         try:
                             output = memory_view()
                         except Exception as exc:

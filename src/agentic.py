@@ -48,6 +48,7 @@ from rag import (
     document_suffix,
     numbered_excerpt,
     read_document_stream,
+    read_pdf_page_text,
 )
 
 _COMMAND_BLOCK_PATTERN = re.compile(
@@ -377,9 +378,9 @@ VIEW_IMAGE_TOOL = _tool(
 
 VIEW_PDF_PAGE_TOOL = _tool(
     "view_pdf_page",
-    "Inspect one PDF page visually when text is insufficient for a chart, diagram, scan, or "
-    "layout. Use read_file for extracted text. Page numbers start at 1. Cite the filename "
-    "and page number.",
+    "Inspect one PDF page in documents/. Returns an image with vision or extracted text "
+    "with OCR support. Use it for a specific scan, chart, diagram, or layout. Page numbers "
+    "start at 1. Cite the filename and page number.",
     {
         "path": {"type": "string", "description": "PDF path starting with documents/."},
         "page": {"type": "integer", "minimum": 1},
@@ -589,15 +590,17 @@ class DocumentFiles:
             raise ValueError("Unsupported/binary document.")
         return result
 
+    def pdf_page(self, name, number, *, image):
+        if not name.lower().endswith(".pdf"):
+            raise ValueError("Choose a PDF file.")
+        with self._open_file(name) as (stream, size):
+            if size > PDF_SIZE_LIMIT:
+                raise ValueError(f"PDF exceeds the {PDF_SIZE_LIMIT // (1024 * 1024)} MiB limit.")
+            return pdf_page_image(stream, number) if image else read_pdf_page_text(stream, number)
+
     def image(self, name):
         if page := pdf_page_reference(name):
-            filename, number = page
-            with self._open_file(filename) as (stream, size):
-                if size > PDF_SIZE_LIMIT:
-                    raise ValueError(
-                        f"PDF exceeds the {PDF_SIZE_LIMIT // (1024 * 1024)} MiB limit."
-                    )
-                return pdf_page_image(stream, number)
+            return self.pdf_page(*page, image=True)
         mime = image_mime_type(name)
         if not mime:
             raise ValueError("Unsupported image format.")
@@ -689,6 +692,45 @@ class DocumentFiles:
         return result
 
 
+def _available_file_types(root, *, images=False, pdf=False, exclude=()):
+    wanted = {"file", "entry"}
+    if images:
+        wanted.add("image")
+    if pdf:
+        wanted.add("pdf")
+    found = set()
+    pending = [] if root.is_symlink() else [root]
+    while pending:
+        folder = pending.pop()
+        with suppress(OSError), os.scandir(folder) as entries:
+            for entry in entries:
+                if folder == root and entry.name in exclude:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    found.add("entry")
+                    pending.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    # An image extension can still contain readable text, such as SVG source.
+                    found.update(("entry", "file"))
+                    if entry.name.lower().endswith(".pdf"):
+                        found.add("pdf")
+                    elif images and image_mime_type(entry.name):
+                        found.add("image")
+                if wanted <= found:
+                    return found
+    return found
+
+
+def _has_backups(folder):
+    if not folder.is_symlink():
+        with suppress(OSError), os.scandir(folder) as entries:
+            for entry in entries:
+                with suppress(OSError):
+                    if entry.is_dir(follow_symlinks=False) and _backup_entries(entry.path):
+                        return True
+    return False
+
+
 class ChatFiles:
     """Expose two named, separately sandboxed roots; never expose the chat root itself."""
 
@@ -701,6 +743,45 @@ class ChatFiles:
         self.roots = {
             name: DocumentFiles(self.chat_folder / name) for name in ("projects", "documents")
         }
+
+    def available_tools(self, *, vision, pdf_pages, project_writes, knowledge, archive):
+        documents = _available_file_types(
+            self.roots["documents"].root, images=vision, pdf=pdf_pages,
+        )
+        project_root = self.roots["projects"].root
+        projects = _available_file_types(project_root, exclude=("backups",))
+        backups = not project_root.is_symlink() and _has_backups(project_root / "backups")
+        local = documents | projects
+        files = "file" in local or backups
+        names = set()
+        if files or knowledge or archive:
+            names.add("read_file")
+        if "file" in local or knowledge:
+            names.add("search_files")
+        if files:
+            names.add("review_file")
+        if backups:
+            names.add("list_backups_for_file")
+        if vision and "image" in documents:
+            names.add("view_image")
+        if pdf_pages and "pdf" in documents:
+            names.add("view_pdf_page")
+        if project_writes:
+            names.update(("create_file", "add_libraries"))
+            if "entry" in local:
+                names.add("copy_files")
+            if "entry" in projects:
+                names.update(("edit_file", "move_files", "delete_files"))
+            if backups:
+                names.add("revert_file_from_backup")
+        return names
+
+    def pdf_page_text(self, path, number):
+        if not isinstance(path, str) or not path.startswith("documents/"):
+            raise ValueError("Use a PDF path starting with documents/.")
+        return self.roots["documents"].pdf_page(
+            path.removeprefix("documents/"), number, image=False,
+        )
 
     def view_image(self, path):
         if not isinstance(path, str) or not path.startswith("documents/"):

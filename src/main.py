@@ -22,6 +22,7 @@ from agentic import (
     CODING_INSTRUCTION,
     LEGACY_FILE_WRITE_INSTRUCTION,
     PROJECT_WRITE_INSTRUCTION,
+    ChatFiles,
     extract_commands,
     image_attachment_note,
     parse_file_heredoc,
@@ -64,6 +65,7 @@ from rag import (
     DocumentIndexer,
     MissingDocumentLibraryError,
     format_document_context,
+    pdf_ocr_available,
     read_document,
     retrieve,
 )
@@ -105,7 +107,8 @@ CUSTOM_MODEL_FILE_KINDS = ("executable", "model", "mmproj")
 def build_system_prompt(agent_mode, style="neutral", *, memories=False):
     prompt = (
         "You are a helpful assistant. Answer clearly. Use Markdown when it improves readability. "
-        "Use available tools when they can materially improve the answer, even without a request "
+        "Use the tools listed for the current request when they can materially improve the answer, "
+        "even without a request "
         "to look things up. Check useful sources before guessing or asking. Once you have enough "
         "evidence, answer directly. If a missing detail could change the result, ask one brief "
         "question about it. Otherwise make a reasonable assumption and proceed.\n"
@@ -973,6 +976,22 @@ class ChatController:
                 r"(?:^|\s)(?:--mmproj|-mm|--mmproj-url|-mmu)(?:\s|=)", config.get("extra", "")
             )
         )
+
+    def _pdf_vision_available(self):
+        if not pdf_renderer_available():
+            return False
+        if self.client.vision_enabled:
+            return True
+        running = self.model_server.running_config
+        return bool(
+            not self.external_model_server and running and not running.get("vision_fallback")
+            and self._can_load_vision(self._configured_vision_preferences(running))
+        )
+
+    def _knowledge_tools_available(self):
+        with suppress(OSError, ValueError, sqlite3.Error):
+            return self.knowledge.has_active_packs()
+        return False
 
     def _enable_pdf_vision(self, chat_id):
         """Reload the owned chat server between model turns, while holding the model lock."""
@@ -1889,8 +1908,11 @@ class ChatController:
                 settings["preserve_reasoning"] is True,
                 self._warm_thinking(chat, settings),
                 chat_tools(
-                    files=True, memories=memories, vision=self.client.vision_enabled,
-                    project_writes=project_writes,
+                    files=ChatFiles(self.store.folder(chat_id)),
+                    memories=memories, vision=self.client.vision_enabled,
+                    pdf_pages=self._pdf_vision_available() or pdf_ocr_available(),
+                    project_writes=project_writes, knowledge=self._knowledge_tools_available(),
+                    archive=bool(settings.get("context_start")),
                 ),
                 capacity,
                 self._model_lock,
@@ -2680,19 +2702,6 @@ class ChatController:
         def context_trimmed(removed):
             self._generation_context_start = initial_start + removed
 
-        pdf_relevant = (
-            any(path.lower().endswith(".pdf") for path in attached)
-            or any(".pdf, lines " in reference.lower() for reference, _ in retrieved)
-            or re.search(r"\bpdf\b", query, re.IGNORECASE)
-            or any(".pdf" in item["content"].lower() for item in history[-4:])
-        )
-        pdf_pages = bool(pdf_relevant and pdf_renderer_available() and (
-            self.client.vision_enabled or (
-                not self.external_model_server
-                and (running := self.model_server.running_config)
-                and self._can_load_vision(self._configured_vision_preferences(running))
-            )
-        ))
         chat_id = self._generation_chat_id
 
         def can_write_projects():
@@ -2713,18 +2722,20 @@ class ChatController:
             lambda text: self.view.dispatch(self.view.notify, text),
             thinking_parameters_for_reply,
             documents=folder,
-            memory_view=(lambda: view_memories(self.memories, enabled=memories_enabled))
-            if memory_enabled
-            else None,
+            memory_view=lambda: view_memories(self.memories, enabled=memories_enabled),
             on_seed=record_seed,
             on_context=self._set_context_processing,
             on_context_trim=context_trimmed,
             context_user_content=context_user_content,
             expand_context=self._generation_expanding,
             image_paths=images,
-            pdf_pages=pdf_pages,
+            pdf_pages=self._pdf_vision_available(),
+            pdf_ocr=pdf_ocr_available(),
+            knowledge_tools=self._knowledge_tools_available,
+            archive_tools=bool(generation_settings.get("context_start")),
             enable_pdf_vision=lambda: self._enable_pdf_vision(chat_id),
-            can_write_projects=can_write_projects if project_writes else None,
+            can_write_projects=can_write_projects,
+            can_view_memories=memories_enabled,
             on_tool_dependency=lambda message: self.view.dispatch(
                 self.view._show_alert, "Dependency required", message,
             ),

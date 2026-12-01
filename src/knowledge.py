@@ -1141,6 +1141,10 @@ class KnowledgeLibrary:
             if on and not m.get("compatibility_error") and m["pack_id"] not in contained
         ]
 
+    def has_active_packs(self):
+        with self.lock:
+            return bool(self._active())
+
     def import_pack(self, path, progress=None, *, _consume=False):
         def report(stage):
             if progress:
