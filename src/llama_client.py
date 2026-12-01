@@ -25,7 +25,7 @@ from agentic import (
     ChatFiles,
     handle_tool_call,
 )
-from images import pdf_page_reference
+from images import MissingPdfRendererError, pdf_page_reference
 from memory import VIEW_MEMORIES_TOOL, _fence_after, excessive_hidden_reply, memory_review
 from rag import (
     DOCUMENT_QUESTIONS_INSTRUCTION,
@@ -715,8 +715,16 @@ class LlamaClient:
         pdf_pages=False,
         enable_pdf_vision=None,
         can_write_projects=None,
+        on_tool_dependency=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
+        warned_dependencies = set()
+
+        def warn_tool_dependency(message):
+            if on_tool_dependency is not None and message not in warned_dependencies:
+                warned_dependencies.add(message)
+                on_tool_dependency(message)
+
         with closing(_DebugCapture()) as self._capture:
             self._capture.write("start", server_url=self.settings.server_url)
             history = list(messages)
@@ -876,17 +884,21 @@ class LlamaClient:
                                 output = json.dumps({"path": path})
                             tool_message["image_parts"] = [_image_part(*image)]
                         except (KeyError, OSError, ValueError, TypeError) as exc:
+                            if isinstance(exc, MissingPdfRendererError):
+                                warn_tool_dependency(str(exc))
                             output = json.dumps({"error": f"Could not open image: {exc}"})
                     elif name == "view_memories" and memory_view is not None:
                         try:
                             output = memory_view()
                         except Exception as exc:
                             output = json.dumps({"error": f"Could not read memories: {exc}"})
-                    elif name in PROJECT_WRITE_TOOL_NAMES:
-                        enabled = can_write_projects is not None and can_write_projects()
-                        output = handle_tool_call(call, files, allow_project_writes=enabled)
                     else:
-                        output = handle_tool_call(call, files)
+                        enabled = (name in PROJECT_WRITE_TOOL_NAMES
+                                   and can_write_projects is not None and can_write_projects())
+                        output = handle_tool_call(
+                            call, files, allow_project_writes=enabled,
+                            on_missing_dependency=warn_tool_dependency,
+                        )
                     tool_message["content"] = output
                     history.append(tool_message)
                     if name == "review_file" and (path := json.loads(output).get("path")):

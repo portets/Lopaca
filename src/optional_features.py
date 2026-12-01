@@ -38,9 +38,10 @@ _OPTIONAL_REQUIREMENTS = (
         "ocrmypdf": "ocrmypdf>=17",
         "pypdfium2": "pypdfium2",
         "numpy": "numpy",
+        "conan": "conan>=2",
     }
 )
-_READY_VERSION = "3"
+_READY_VERSION = "4"
 _PROBE = r"""
 import json
 import re

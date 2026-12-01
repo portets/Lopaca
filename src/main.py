@@ -2725,6 +2725,9 @@ class ChatController:
             pdf_pages=pdf_pages,
             enable_pdf_vision=lambda: self._enable_pdf_vision(chat_id),
             can_write_projects=can_write_projects if project_writes else None,
+            on_tool_dependency=lambda message: self.view.dispatch(
+                self.view._show_alert, "Dependency required", message,
+            ),
         )
         finished_at = time.time()
         self._generation_answer_complete = not error and not self.stop_requested

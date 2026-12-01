@@ -35,9 +35,15 @@ from images import (
     pdf_page_reference,
     read_image,
 )
+from project_libraries import (
+    PROJECT_LIBRARY_LANGUAGES,
+    MissingProjectToolError,
+    install_project_libraries,
+)
 from rag import (
     ARCHIVE_SUFFIXES,
     PDF_SIZE_LIMIT,
+    MissingDocumentDependencyError,
     archive_size_limit,
     document_suffix,
     numbered_excerpt,
@@ -326,9 +332,37 @@ REVERT_FILE_TOOL = _tool(
     ["path", "version"],
 )
 
+ADD_LIBRARIES_TOOL = _tool(
+    "add_libraries",
+    "Set up named registry dependencies for this chat's project. Create any required project "
+    "manifest first and use the result to finish the project's setup. For local source in "
+    "documents/, inspect its layout and use copy_files if it can be used as-is. Python uses "
+    "projects/.venv, reuses matching system packages, and installs prebuilt wheels. "
+    "Use Maven coordinates for Java and Kotlin, NuGet package names for .NET, Pub packages for "
+    "Dart and Flutter, gems for Ruby, and Conan names or name/version for C and C++. Existing "
+    "vcpkg projects use port names when vcpkg is installed. Use any returned configure_command "
+    "or run_with to prepare a runnable command button. Use returned package names, imported "
+    "targets, and entry points exactly as reported. Reuse already_installed dependencies. "
+    "If pkg_config_packages is present, use its module names for compiler and linker flags. "
+    "Read the result before claiming "
+    "installation worked. This tool does not run the project.",
+    {
+        "language": {
+            "type": "string",
+            "enum": list(PROJECT_LIBRARY_LANGUAGES),
+        },
+        "packages": {
+            "type": "array", "minItems": 1, "items": {"type": "string"},
+            "description": "Example formats: Maven group:artifact:version, NuGet name@version, "
+            "Ruby gem@version, Dart or Flutter name:version, Conan name/version, vcpkg port-name.",
+        },
+    },
+    ["language", "packages"],
+)
+
 PROJECT_WRITE_TOOLS = (
     CREATE_FILE_TOOL, EDIT_FILE_TOOL, COPY_FILES_TOOL, MOVE_FILES_TOOL, DELETE_FILES_TOOL,
-    REVERT_FILE_TOOL,
+    REVERT_FILE_TOOL, ADD_LIBRARIES_TOOL,
 )
 PROJECT_WRITE_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in PROJECT_WRITE_TOOLS)
 
@@ -685,6 +719,42 @@ class ChatFiles:
     def review_file(self, path):
         root, relative = self._local_path(path)
         return {"path": f"{root}/{relative}", "text": self.roots[root].text(relative)}
+
+    def add_libraries(self, language, packages):
+        if not (
+            isinstance(language, str)
+            and isinstance(packages, list)
+            and packages
+            and all(isinstance(package, str) and package for package in packages)
+        ):
+            raise ValueError("Provide a language and a non-empty list of package names.")
+        language = language.casefold()
+        if language not in PROJECT_LIBRARY_LANGUAGES:
+            raise ValueError(f"No package manager supported for {language}.")
+        packages = list(dict.fromkeys(packages))
+        result = {"language": language}
+        try:
+            with (
+                _PROJECT_WRITE_LOCK,
+                _open_directory(self.chat_folder, ("projects",)) as folder,
+            ):
+                result.update(install_project_libraries(
+                    self.chat_folder.absolute() / "projects", language, packages,
+                    before_manifest=lambda name: self._back_up_library_manifest(folder, name),
+                ))
+        except MissingProjectToolError:
+            raise
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            result["error"] = str(exc)
+        return result
+
+    def _back_up_library_manifest(self, folder, name):
+        relative = self._project_path(name)
+        if relative in self._written_projects:
+            return
+        with suppress(FileNotFoundError), _open_regular_file(folder, relative.name) as (file, info):
+            self._save_project_backup(relative, file, info.st_size)
+        self._written_projects.add(relative)
 
     def create_file(self, path, contents, replace=False):
         if not isinstance(path, str) or not isinstance(contents, str) or type(replace) is not bool:
@@ -1158,7 +1228,7 @@ class ChatFiles:
         return result
 
 
-def handle_tool_call(call, files=None, *, allow_project_writes=False):
+def handle_tool_call(call, files=None, *, allow_project_writes=False, on_missing_dependency=None):
     """Dispatch the enabled tools for the current request."""
     function = call["function"]
     name = function["name"]
@@ -1178,6 +1248,7 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False):
                 move_files=files.move_files,
                 delete_files=files.delete_files,
                 revert_file_from_backup=files.revert_file_from_backup,
+                add_libraries=files.add_libraries,
             )
     try:
         if name not in handlers:
@@ -1187,6 +1258,10 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False):
             raise ValueError("Tool arguments must be a JSON object.")
         return json.dumps(handlers[name](**arguments), ensure_ascii=name != "review_file")
     except (OSError, ValueError, TypeError) as exc:
+        if on_missing_dependency and isinstance(
+            exc, (MissingDocumentDependencyError, MissingProjectToolError)
+        ):
+            on_missing_dependency(str(exc))
         return json.dumps({"error": str(exc)})
 
 
@@ -1216,6 +1291,26 @@ PROJECT_WRITE_INSTRUCTION = (
     "Use copy_files to bring documents or dependencies into projects, create_file with "
     "replace=true for a full rewrite, and revert_file_from_backup to restore a verified backup. "
     "Use delete_files only when asked to remove project files or folders. "
+    "Finish project setup for the user. Save the source, entry point, and any missing "
+    "manifest, build file, or configuration the chosen ecosystem needs. Use the project's "
+    "existing conventions. Create required manifests before calling add_libraries, including "
+    "the .NET project file or Dart/Flutter pubspec.yaml. Look in documents/ first and use "
+    "copy_files for local dependencies that work as-is. Call add_libraries early for registry "
+    "dependencies. If setup fails, fix project files or arguments you can correct and retry. "
+    "If a manager is missing, name it and explain what installing it enables. Offer a practical "
+    "approved setup command or fallback. add_libraries handles registry dependency builds "
+    "inside projects/. For Conan and CMake, save CMakeLists.txt with the app target and "
+    "dependency links, then use the returned "
+    "configure_command or the project's generated configuration. For any language, offer one "
+    "fenced bash block for any outstanding approved setup, configuration, build, and launch "
+    "steps when they can run together. "
+    "Join dependent steps with && so a failure stops the command. Use any returned run_with "
+    "prefix and the project .venv/bin/python for Python dependencies installed there. "
+    "Use cmake_packages names with find_package(... CONFIG REQUIRED) and link the reported "
+    "imported targets. Apply this metadata to CMakeLists.txt before offering the build command. "
+    "Use generated configs before looking into a dependency's internal cache. "
+    "For later runs, reuse the installation and build when applicable. Identify any prerequisite "
+    "the user still needs to provide. Claim installation or execution only after it succeeds. "
     "Lopaca automatically keeps restore points when existing project files are changed or "
     "rolled back. Use list_backups_for_file to find a version when needed. "
     "After saving, confirm the path and briefly summarize the result. Show the file contents "

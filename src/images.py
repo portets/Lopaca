@@ -128,12 +128,17 @@ def pdf_page_reference(path):
     return (match[1], int(match[2])) if match else None
 
 
+class MissingPdfRendererError(ValueError):
+    def __init__(self):
+        super().__init__("Install Lopaca Optional Features to view PDF pages.")
+
+
 def pdf_page_image(source, number):
     """Render one PDF page to PNG using the installed PDFium."""
     try:
         import pypdfium2 as pdfium
     except ImportError as exc:
-        raise ValueError("Install Lopaca Optional Features to view PDF pages.") from exc
+        raise MissingPdfRendererError() from exc
     # PDFium cannot safely run concurrently in one process.
     with _PDFIUM_LOCK:
         try:
@@ -157,6 +162,6 @@ def pdf_page_image(source, number):
                         image.save(output, format="PNG", compress_level=1)
                         return "image/png", output.getvalue()
         except ImportError as exc:
-            raise ValueError("Install Lopaca Optional Features to render PDF pages.") from exc
+            raise MissingPdfRendererError() from exc
         except pdfium.PdfiumError as exc:
             raise ValueError(f"Could not open PDF: {exc}") from exc
