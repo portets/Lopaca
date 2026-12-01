@@ -199,6 +199,13 @@ window.lopaca-main, .transcript-scroll, .transcript {
     background-color: alpha(@theme_fg_color,0.07);
 }
 .workspace-list row.active-chat, .workspace-list row:selected {
+    background-color: alpha(@theme_fg_color,0.13);
+    color: @theme_fg_color;
+}
+.workspace-list row.active-chat:hover, .workspace-list row:selected:hover {
+    background-color: alpha(@theme_fg_color,0.18);
+}
+.workspace-list row.unseen-activity:not(.active-chat):not(:selected) {
     background-color: alpha(@theme_selected_bg_color,0.4);
 }
 .chat-row {
@@ -273,7 +280,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
     animation: first-launch-pulse 400ms ease-in-out infinite alternate;
 }
 .chat-list-row {
-    /* Theme defaults; add overrides here when needed. */
+    border-radius: 9px;
 }
 .chat-list-label {
     /* Theme defaults; add overrides here when needed. */
@@ -296,7 +303,14 @@ window.lopaca-main, .transcript-scroll, .transcript {
     -gtk-secondary-caret-color: transparent;
 }
 .user-message {
-    background-color: alpha(@accent_bg_color,0.5);
+    background-color: alpha(@accent_bg_color, 0.75);
+    color: white;
+}
+.dark-user-message-text .user-message {
+    color: black;
+}
+.user-message link {
+    color: inherit;
 }
 .message-attachment-button {
     min-width: 0;
@@ -325,6 +339,9 @@ window.lopaca-main, .transcript-scroll, .transcript {
     font-size: 0.78em;
     font-weight: 700;
     opacity: 0.68;
+}
+.user-message .message-role {
+    opacity: 1;
 }
 .message-time {
     opacity: 0;
@@ -359,7 +376,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
 }
 .thinking {
     background-color: alpha(@theme_fg_color,0.065);
-    border-left: 3px solid @accent_color;
+    border-left: 3px solid alpha(@accent_bg_color,0.95);
     padding: 3px 10px;
     margin-bottom: 8px;
     border-radius: 5px;
@@ -433,6 +450,11 @@ window.lopaca-main, .transcript-scroll, .transcript {
     border-radius: 8px;
     padding: 9px 11px;
 }
+.user-message .code-block-frame {
+    background-color: mix(@theme_bg_color, @theme_fg_color, 0.09);
+    border-color: mix(@theme_bg_color, @theme_fg_color, 0.22);
+    color: @theme_fg_color;
+}
 .code-block {
     font-family: monospace;
     font-size: 0.94em;
@@ -455,7 +477,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
 }
 .markdown-quote {
     padding: 6px 10px;
-    border-left: 3px solid @accent_color;
+    border-left: 3px solid alpha(@accent_bg_color,0.95);
     background-color: alpha(@theme_fg_color,0.035);
 }
 
@@ -1095,6 +1117,8 @@ class ChatWindow(Adw.ApplicationWindow):
         self._notification_model_busy = False
         self._running_commands = 0
         self._command_close_prompts = {}
+        self._unseen_chat_activity = set()
+        self._deferred_command_results = {}
         self._condensing_context = False
         self._response_row = None
         self._response_chat_id = None
@@ -1108,6 +1132,10 @@ class ChatWindow(Adw.ApplicationWindow):
         self.set_size_request(760, 520)
         self._apply_css()
         self._build_ui()
+        style_manager = Adw.StyleManager.get_for_display(self.get_display())
+        style_manager.connect("notify", self._message_theme_changed)
+        self.get_settings().connect("notify::gtk-theme-name", self._message_theme_changed)
+        self._sync_user_message_color()
         controller.attach(self)
         self._welcome_pending = controller.first_launch
         self.connect("map", self._start_date_timer)
@@ -1131,6 +1159,31 @@ class ChatWindow(Adw.ApplicationWindow):
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
+
+    def _message_theme_changed(self, _manager, prop):
+        if prop.name in {
+            "dark", "accent-color", "accent-color-rgba", "high-contrast", "gtk-theme-name",
+            "yaru-accent",
+        }:
+            GLib.idle_add(self._sync_user_message_color)
+
+    def _sync_user_message_color(self):
+        dark = Adw.StyleManager.get_for_display(self.get_display()).get_dark()
+        found, accent = self.get_style_context().lookup_color("accent_bg_color")
+        dark_text = not dark
+        if found:
+            luminance = 0
+            channels = accent.red, accent.green, accent.blue
+            for value, weight in zip(channels, (0.2126, 0.7152, 0.0722), strict=True):
+                linear = value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+                luminance += weight * linear
+            # Dark mode changes to black only for very bright accents.
+            dark_text = luminance >= (0.32 if dark else 0.23)
+        if dark_text:
+            self.add_css_class("dark-user-message-text")
+        else:
+            self.remove_css_class("dark-user-message-text")
+        return False
 
     def _clear_message_selection(self, _gesture, _presses, x, y):
         clicked = self.pick(x, y, Gtk.PickFlags.DEFAULT)
@@ -1205,10 +1258,8 @@ class ChatWindow(Adw.ApplicationWindow):
         heading.set_hexpand(True)
         heading.add_css_class("title-2")
         top.append(heading)
-        new_chat_button = Gtk.Button(label="New chat", icon_name="list-add-symbolic")
+        new_chat_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Chat")
         new_chat_button.add_css_class("new-chat-button")
-        new_chat_button.add_css_class("suggested-action")
-        new_chat_button.set_tooltip_text("New Chat")
         new_chat_button.connect("clicked", lambda *_: self.controller.new_chat())
         top.append(new_chat_button)
         sidebar.append(top)
@@ -1865,6 +1916,7 @@ class ChatWindow(Adw.ApplicationWindow):
         # Release the sidebar row before refresh removes it and GTK moves focus.
         self.set_focus(self.prompt)
         self.chat = chat
+        self._unseen_chat_activity.discard(chat["id"])
         self.set_chat_title(chat["title"])
         self.folder_label.set_text(f"Chat folder: {folder}")
         self.render_history(chat["messages"])
@@ -1872,10 +1924,24 @@ class ChatWindow(Adw.ApplicationWindow):
             self._append_message_day(self._response_row.timestamp)
             self.transcript.append(self._response_row)
             self.scroll_bottom(True)
+        for diagnostics, command in self._deferred_command_results.pop(chat["id"], ()):
+            self._append_command_result(diagnostics, command)
         stats = chat.get("inference_stats", {})
         self.context_used = stats.get("context_used")
         self.tokens_per_second = None
         self._refresh_inference_stats()
+
+    def mark_chat_activity(self, chat_id):
+        if self.chat is None or self.chat["id"] == chat_id:
+            return False
+        if chat_id in self._unseen_chat_activity:
+            return True
+        for row in self._chat_rows:
+            if row.chat_id == chat_id:
+                self._unseen_chat_activity.add(chat_id)
+                row.add_css_class("unseen-activity")
+                return True
+        return False
 
     def show_sidebar(self, chats, active_id):
         self._clear_drop_indicator()
@@ -1892,11 +1958,16 @@ class ChatWindow(Adw.ApplicationWindow):
                 active = row.chat_id == active_id
                 if active:
                     row.add_css_class("active-chat")
+                    row.remove_css_class("unseen-activity")
                     self.chat_list.select_row(row)
                 else:
                     row.remove_css_class("active-chat")
             return
         self._sidebar_signature = signature
+        chat_ids = {chat["id"] for chat in chats}
+        self._unseen_chat_activity.intersection_update(chat_ids)
+        for chat_id in self._deferred_command_results.keys() - chat_ids:
+            del self._deferred_command_results[chat_id]
         self._chat_rows = []
         self._dragged_row = None
         while (child := self.chat_list.get_first_child()) is not None:
@@ -1913,6 +1984,8 @@ class ChatWindow(Adw.ApplicationWindow):
             if chat["id"] == active_id:
                 row.add_css_class("active-chat")
                 active = row
+            elif chat["id"] in self._unseen_chat_activity:
+                row.add_css_class("unseen-activity")
             label = Gtk.Label(label=chat.get("title", "New chat"), xalign=0)
             label.add_css_class("chat-list-label")
             label.set_ellipsize(Pango.EllipsizeMode.END)
@@ -2567,6 +2640,8 @@ class ChatWindow(Adw.ApplicationWindow):
         self._response_row.message_text = text
         if self._response_row.get_parent() == self.transcript:
             self.scroll_bottom()
+        elif text.strip():
+            self.mark_chat_activity(self._response_chat_id)
         return False
 
     def _render_streamed_answer(self, text):
@@ -5033,19 +5108,32 @@ class ChatWindow(Adw.ApplicationWindow):
 
             close.connect("clicked", requested)
             wrapper.append(close)
+        else:
+            self.mark_chat_activity(key[0])
         self._command_close_prompts[stop] = key, row
         return False
 
     def show_command_result(self, chat_id, diagnostics, stop, command):
         self._remove_command_close_prompt(stop)
-        message = (
+        self.set_command_running(False)
+        if self.chat["id"] != chat_id:
+            if self.mark_chat_activity(chat_id):
+                results = self._deferred_command_results.setdefault(chat_id, [])
+                results.append((diagnostics, command))
+                self.notify(f"{self._command_result_message(diagnostics)} {diagnostics}".strip())
+        else:
+            self._append_command_result(diagnostics, command)
+        return False
+
+    @staticmethod
+    def _command_result_message(diagnostics):
+        return (
             "Command reported an error or warning:" if diagnostics
             else "Command completed successfully."
         )
-        self.set_command_running(False)
-        if self.chat["id"] != chat_id:
-            self.notify(f"{message} {diagnostics}".strip())
-            return False
+
+    def _append_command_result(self, diagnostics, command):
+        message = self._command_result_message(diagnostics)
         wrapper = self.append_command_message(message)
         if diagnostics:
             append_code_block(wrapper, diagnostics)
@@ -5071,7 +5159,6 @@ class ChatWindow(Adw.ApplicationWindow):
 
             send.connect("clicked", send_error)
             wrapper.append(send)
-        return False
 
 
 class Lopaca(Adw.Application):

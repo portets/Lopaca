@@ -2971,6 +2971,8 @@ class ChatController:
         if chat is not None and self.chat["id"] == chat["id"]:
             self.view.finish_response(answer, reasoning)
         else:
+            if chat is not None:
+                self.view.mark_chat_activity(chat["id"])
             self.view.end_response()
         if steering and chat is not None:
             for index, (queued_chat, text, _, attachments) in enumerate(self._pending_messages):
