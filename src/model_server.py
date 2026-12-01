@@ -102,6 +102,25 @@ def server_parameters(config):
     return parameters
 
 
+def model_parameter_overrides(config):
+    defaults = server_parameters({key: config.get(key) for key in ("model", "recommendation")})
+    overrides = dict(config)
+    for key in defaults.keys() & config.keys():
+        default, value = defaults[key], config[key]
+        if type(value) not in (str, int, float):
+            overrides.pop(key)
+            continue
+        value = str(value).strip()
+        if isinstance(default, (int, float)) and value:
+            with suppress(ValueError):
+                if float(value) == default:
+                    overrides.pop(key)
+                    continue
+        if not value or value == str(default):
+            overrides.pop(key)
+    return overrides
+
+
 def launch_command(config, server_url):
     """Build an argv list; additional arguments never run through a shell."""
     executable = Path(config.get("executable", "")).expanduser()
@@ -220,6 +239,7 @@ class ModelServer:
         prepare_config=None,
         on_config=None,
         on_finished=None,
+        restore_on_failure=False,
     ):
         with self._lock:
             if self.busy or self._closed.is_set():
@@ -227,7 +247,8 @@ class ModelServer:
             self.busy = True
         threading.Thread(
             target=self._connect,
-            args=(dict(config), startup, prepare, prepare_config, on_config, on_finished),
+            args=(dict(config), startup, prepare, prepare_config, on_config, on_finished,
+                  restore_on_failure),
             daemon=True,
         ).start()
         return True
@@ -273,8 +294,11 @@ class ModelServer:
         with socket.socket() as probe:
             return probe.connect_ex((address.hostname, address.port or 80)) == 0
 
-    def _connect(self, config, startup, prepare, prepare_config, on_config, on_finished):
+    def _connect(self, config, startup, prepare, prepare_config, on_config, on_finished,
+                 restore_on_failure=False):
         args = None
+        previous = self.running_config if restore_on_failure else None
+        succeeded = False
         try:
             prepared = False
             replacing = prepare is not None and self.running_config is not None
@@ -350,6 +374,7 @@ class ModelServer:
                     continue
                 if on_config:
                     on_config(selected)
+                succeeded = True
                 self._state("Connected")
                 return
             if last_error and not self._closed.is_set():
@@ -366,6 +391,15 @@ class ModelServer:
                 report = self.on_disk_error if is_disk_space_error(exc) else self.on_error
                 report(details)
         finally:
+            if (
+                previous and not succeeded and self.running_config is None
+                and not self._closed.is_set()
+            ):
+                try:
+                    if self._launch(launch_command(previous, self.url), previous):
+                        self._state("Connected")
+                except Exception as exc:
+                    self.on_error(f"Could not restore the previous model: {exc}")
             self.busy = False
             self.on_state(self.status, False)
             if on_finished:

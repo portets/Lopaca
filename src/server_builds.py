@@ -307,6 +307,13 @@ def detect_recommendation(backend=None):
     return recommendation_for("cpu", ())
 
 
+def higher_model_tier(candidate, previous):
+    tiers = tuple(MODEL_RECOMMENDATIONS)
+    return (
+        candidate in tiers and previous in tiers and tiers.index(candidate) < tiers.index(previous)
+    )
+
+
 def recommendation_for_config(config):
     if (profile := config.get("recommendation")) in MODEL_RECOMMENDATIONS:
         return profile
@@ -931,7 +938,7 @@ def _verified_servers(folder, arch, candidates, stopped, on_progress):
 def default_model_configs(
     folder, stopped, on_progress, *, model_key=None, custom_model=None, installed=False,
     discard=lambda: False, on_disk_warning=lambda _message: None,
-    on_model=lambda _server, _key: None,
+    on_model=lambda _server, _key: None, upgrade_from=None,
 ):
     """Start both downloads together when the hardware identifies a model."""
     arch = _server_arch()
@@ -943,6 +950,11 @@ def default_model_configs(
     predicted = model_key or MODEL_RECOMMENDATIONS[recommendation].balanced
     required_compute = MODEL_DOWNLOADS[model_key].minimum_cuda_compute if model_key else 0
     servers = _verified_servers(folder, arch, candidates, stopped, on_progress)
+    if upgrade_from is not None:
+        servers = (
+            server for server in servers
+            if higher_model_tier(server["recommendation"], upgrade_from)
+        )
     if custom_model:
         for server in servers:
             yield {**server, "model": custom_model}
@@ -1002,6 +1014,7 @@ def default_model_configs(
         if (
             not installed
             and (model_key or memory_known)
+            and (upgrade_from is None or higher_model_tier(recommendation, upgrade_from))
             and MODEL_RECOMMENDATIONS[recommendation].cuda_compute >= required_compute
         ):
             pending = downloads.submit(
@@ -1012,6 +1025,8 @@ def default_model_configs(
             if stopped():
                 return
             if first is None:
+                if upgrade_from is not None:
+                    raise RuntimeError("No server build verified a higher hardware tier.")
                 raise RuntimeError("This model requires a compatible Blackwell or newer CUDA GPU.")
             key = model_key or MODEL_RECOMMENDATIONS[first["recommendation"]].balanced
             if pending is not None and key == predicted:

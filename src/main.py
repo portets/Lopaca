@@ -52,7 +52,7 @@ from memory import (
     recall_memories,
     view_memories,
 )
-from model_server import ModelServer
+from model_server import ModelServer, model_parameter_overrides
 from optional_features import (
     activate_optional_packages,
     install_optional_features,
@@ -73,8 +73,10 @@ from server_builds import (
     cached_server_config,
     custom_asset_info,
     default_model_configs,
+    detect_recommendation,
     detect_vision_precision,
     embedding_path,
+    higher_model_tier,
     install_embedding,
     install_model,
     install_vision,
@@ -226,6 +228,8 @@ class ChatController:
         self.model_file_download = None
         self.optional_features_stage = None
         self._pending_default_setup = None
+        self._hardware_upgrade_offer = None
+        self._hardware_upgrade_pending = None
         self.download_cancels = {
             kind: threading.Event() for kind in ("model", "vision", "embedding")
         }
@@ -267,11 +271,7 @@ class ChatController:
             self.history_index.schedule(chat["id"])
         active_chat = app_settings.get("active_chat")
         if not any(chat["id"] == active_chat for chat in chats):
-            active_chat = (
-                max(chats, key=lambda chat: chat.get("updated", chat.get("created", 0)))["id"]
-                if chats
-                else self.store.create()["id"]
-            )
+            active_chat = self._latest_regular_chat(chats)
         self.open_chat(active_chat)
         folder = self.store.root.parent
         configured_model = Path(config.get("model") or ".").expanduser()
@@ -286,6 +286,18 @@ class ChatController:
             ),
             daemon=True,
         ).start()
+        previous_tier = config.get("recommendation")
+        if (
+            not self.first_launch and not self.external_model_server
+            and previous_tier in MODEL_RECOMMENDATIONS
+            and config.get("executable") and config.get("model")
+        ):
+            def detect_upgrade():
+                detected = detect_recommendation()
+                if higher_model_tier(detected, previous_tier):
+                    self.view.dispatch(self._hardware_upgrade_detected, previous_tier, detected)
+
+            threading.Thread(target=detect_upgrade, daemon=True).start()
         partials = [
             key
             for key in MODEL_DOWNLOADS
@@ -311,6 +323,74 @@ class ChatController:
         self._recommended_profile = profile
         self._recommended_vision_precision = vision_precision
         self.view.refresh_model_configuration()
+
+    def _hardware_upgrade_detected(self, previous, detected):
+        dismissed = self.store.load_app_settings().get("hardware_upgrade_dismissed")
+        if dismissed in MODEL_RECOMMENDATIONS and not higher_model_tier(detected, dismissed):
+            return
+        self._hardware_upgrade_offer = previous, detected
+        self._check_hardware_upgrade()
+
+    def _check_hardware_upgrade(self):
+        if self._hardware_upgrade_offer is None and self._hardware_upgrade_pending is None:
+            return
+        if self.external_model_server or (self.connected and not self.model_server.running_config):
+            self._hardware_upgrade_offer = self._hardware_upgrade_pending = None
+            return
+        if self.busy or self.model_setup_busy() or self.switching_model or self.model_switch_target:
+            return
+        if self._hardware_upgrade_pending is not None:
+            if self._model_lock.acquire(blocking=False):
+                self._start_hardware_upgrade()
+        elif self._hardware_upgrade_offer is not None:
+            previous, detected = self._hardware_upgrade_offer
+            if self.view.confirm_hardware_upgrade(
+                lambda accepted, dismiss: self._choose_hardware_upgrade(
+                    previous, detected, accepted, dismiss,
+                )
+            ):
+                self._hardware_upgrade_offer = None
+
+    def _choose_hardware_upgrade(self, previous, detected, accepted, dismiss):
+        if accepted:
+            self._hardware_upgrade_pending = previous
+            self.cancel_chat_warm()
+            self._check_hardware_upgrade()
+        elif dismiss:
+            settings = self.store.load_app_settings()
+            settings["hardware_upgrade_dismissed"] = detected
+            try:
+                self.store.save_app_settings(settings)
+            except OSError as exc:
+                self.view._show_alert("Could not save model settings", str(exc))
+
+    def _start_hardware_upgrade(self):
+        previous, self._hardware_upgrade_pending = self._hardware_upgrade_pending, None
+        started = False
+        try:
+            settings = self.store.load_app_settings()
+            config = settings.get("model_server", {})
+            if config.get("recommendation") != previous or config.get("external"):
+                return
+            self.switching_model = True
+            self.cancel_chat_warm()
+            config = model_parameter_overrides(config)
+            config["model"] = ""
+
+            def finished():
+                try:
+                    connected, props = self._probe_connection()
+                finally:
+                    self._model_lock.release()
+                self.view.dispatch(self._finish_model_switch, None, connected, props)
+
+            started = self._connect_default_model(
+                config, upgrade_from=previous, on_finished=finished,
+            )
+        finally:
+            if not started:
+                self.switching_model = False
+                self._model_lock.release()
 
     def model_recommendation(self):
         config = self.model_configuration() or {}
@@ -686,8 +766,15 @@ class ChatController:
             self.view.notify(f"Could not save first-launch settings: {exc}")
         self.view.update_first_launch()
 
-    def _connect_default_model(self, config, model_key=None, *, installed=False, on_finished=None):
+    def _connect_default_model(self, config, model_key=None, *, installed=False, on_finished=None,
+                               upgrade_from=None):
         self.download_cancels["model"].clear()
+        folder = self.store.root.parent
+        fresh_downloads = {
+            str(model_path(folder, key)): key for key in MODEL_DOWNLOADS
+            if not installed and not (model_path(folder, key).exists()
+                                      or model_download_path(folder, key).exists())
+        }
         path = config.get("model")
         custom_model = path if (
             not model_key and path and not self._is_managed_asset("model", path)
@@ -801,6 +888,7 @@ class ChatController:
                                 self.view._show_alert, "Disk space warning", message
                             ),
                             on_model=queue_assets,
+                            upgrade_from=upgrade_from,
                         )
                     finally:
                         vision_stop.set()
@@ -838,7 +926,9 @@ class ChatController:
                         "vision_precision",
                     )
                     if key in paths
-                }
+                },
+                automatic_key=fresh_downloads.get(paths["model"]),
+                upgrade=upgrade_from is not None,
             )
             if not installed and not embedding_started:
                 self.download_embedding(automatic=True, profile=paths["recommendation"])
@@ -849,6 +939,7 @@ class ChatController:
             prepare_config=prepare_vision,
             on_finished=on_finished,
             on_config=lambda paths: self.view.dispatch(save, paths),
+            restore_on_failure=upgrade_from is not None,
         )
 
     def _model_download_progress(self, stage, item, percent):
@@ -1646,25 +1737,74 @@ class ChatController:
         model_path(folder, key).unlink(missing_ok=True)
         model_download_path(folder, key).unlink(missing_ok=True)
 
-    def _save_downloaded_model(self, paths):
+    @staticmethod
+    def _model_file_identity(path):
+        with suppress(OSError):
+            if path.is_file() and not path.is_symlink():
+                info = path.stat()
+                return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        return None
+
+    def _remove_obsolete_automatic_models(self, settings, config):
+        rule = MODEL_RECOMMENDATIONS[config["recommendation"]]
+        keep = {rule.balanced, rule.faster, rule.better}
+        automatic = settings.get("automatic_model_files", {})
+        folder = self.store.root.parent
+        custom_paths = set()
+        for filename in settings.get("custom_model_files", {}).get("model", {}):
+            with suppress(OSError, RuntimeError):
+                custom_paths.add(Path(filename).expanduser().resolve())
+        for key in automatic.keys() - keep:
+            if key not in MODEL_DOWNLOADS:
+                continue
+            path = model_path(folder, key)
+            if str(path) == config.get("model"):
+                continue
+            current = self._model_file_identity(path)
+            if (
+                current is not None and current == automatic[key]
+                and path.resolve() not in custom_paths
+            ):
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    self.view._show_alert("Could not remove previous model", str(exc))
+                    continue
+            automatic.pop(key)
+
+    def _save_downloaded_model(self, paths, *, automatic_key=None, upgrade=False):
         paths = {
             key: value for key, value in paths.items()
             if key not in {"vision_family", "load_vision", "vision_inferred", "vision_fallback"}
         }
         settings = self.store.load_app_settings()
-        config = settings.get("model_server", {}) | paths
+        previous = settings.get("model_server", {})
+        config = (model_parameter_overrides(previous) if upgrade else previous) | paths
         settings["model_server"] = config
-        if managed_server_file(self.store.root.parent, config.get("executable")):
+        folder = self.store.root.parent
+        if automatic_key and (
+            identity := self._model_file_identity(model_path(folder, automatic_key))
+        ):
+            settings.setdefault("automatic_model_files", {})[automatic_key] = identity
+        if managed_server_file(folder, config.get("executable")):
             settings["managed_model_server"] = {
                 key: config.get(key)
                 for key in ("executable", "backend", "devices", "version", "recommendation")
             }
         try:
             self.store.save_app_settings(settings)
+            if upgrade:
+                self._remove_obsolete_automatic_models(settings, config)
+                self.store.save_app_settings(settings)
         except OSError as exc:
             self.view._show_alert("Could not save model paths", str(exc))
         else:
-            self.view.refresh_model_configuration()
+            if upgrade:
+                self._set_model_recommendation(
+                    config["recommendation"], config.get("vision_precision") or "FP16",
+                )
+            else:
+                self.view.refresh_model_configuration()
 
     def _model_server_changed(self, text, busy):
         self.view.dispatch(self.view.update_model_server, text, busy)
@@ -1695,6 +1835,7 @@ class ChatController:
         if changed:
             self.view.refresh_model_configuration()
             self._schedule_chat_warm()
+        self._check_hardware_upgrade()
         return False
 
     def _monitor_connection(self):
@@ -1826,11 +1967,21 @@ class ChatController:
         self._show_disk_usage()
         return False
 
-    def refresh(self):
-        self.view.show_sidebar(self.store.list(), self.chat["id"] if self.chat else None)
+    def refresh(self, *, reveal_active=False):
+        self.view.show_sidebar(
+            self.store.list(), self.chat["id"] if self.chat else None, reveal_active=reveal_active,
+        )
 
     def new_chat(self):
         self.open_chat(self.store.create()["id"])
+
+    def _latest_regular_chat(self, chats):
+        latest = max(
+            (chat for chat in chats if not chat["archived"]),
+            key=lambda chat: chat.get("updated", chat["created"]),
+            default=None,
+        )
+        return (latest or self.store.create())["id"]
 
     def open_chat(self, chat_id):
         self.cancel_chat_warm()
@@ -1841,7 +1992,7 @@ class ChatController:
         self._apply_chat_settings()
         self.view.update_thinking_options()
         self.view.show_chat(self.chat, self.store.folder(chat_id))
-        self.refresh()
+        self.refresh(reveal_active=True)
         self.view.set_prompt(self._drafts.get(chat_id, ""))
         self._show_disk_usage()
         context_used = (
@@ -1974,24 +2125,57 @@ class ChatController:
         self.view.dispatch(self.refresh)  # Rebuild rows after GTK finishes the drop.
         return True
 
-    def delete_chat(self, chat_id):
-        self.store.delete(chat_id)
-        if self.busy and chat_id == self._generation_chat_id:
-            self._generation_deleted = True
-            self.stop()
-        self._pending_messages = deque(
-            item for item in self._pending_messages if item[0] != chat_id
-        )
-        self.history_index.delete(chat_id)
-        self._chat_speeds.pop(chat_id, None)
-        if self.chat and self.chat["id"] == chat_id:
-            remaining = self.store.list()
-            self.open_chat(remaining[0]["id"] if remaining else self.store.create()["id"])
+    def set_chat_archived(self, chat_id, archived):
+        settings = self.store.load_settings(chat_id)
+        if archived:
+            settings["archived"] = True
+        else:
+            settings.pop("archived", None)
+        try:
+            self.store.save_settings(chat_id, settings)
+        except OSError as exc:
+            self.view.notify(f"Could not update chat archive: {exc}")
+            return
+        if archived:
+            self.open_chat(self._latest_regular_chat(self.store.list()))
         else:
             self.refresh()
+
+    def delete_chat(self, chat_id):
+        self._delete_chats((chat_id,))
+
+    def delete_archive(self):
+        self._delete_chats(chat["id"] for chat in self.store.list() if chat["archived"])
+
+    def _delete_chats(self, chat_ids):
+        deleted = set()
+        errors = []
+        for chat_id in chat_ids:
+            try:
+                self.store.delete(chat_id)
+            except OSError as exc:
+                errors.append(str(exc))
+                continue
+            deleted.add(chat_id)
+            if self.busy and chat_id == self._generation_chat_id:
+                self._generation_deleted = True
+                self.stop()
+            self.history_index.delete(chat_id)
+            self._chat_speeds.pop(chat_id, None)
+            self._drafts.pop(chat_id, None)
+            self._draft_attachments.pop(chat_id, None)
+        self._pending_messages = deque(
+            item for item in self._pending_messages if item[0] not in deleted
+        )
+        if self.chat and self.chat["id"] in deleted:
+            self.chat = None
+            remaining = next((chat for chat in self.store.list() if not chat["archived"]), None)
+            self.open_chat((remaining or self.store.create())["id"])
+        elif deleted:
+            self.refresh()
             self._drain_messages()
-        self._drafts.pop(chat_id, None)
-        self._draft_attachments.pop(chat_id, None)
+        if errors:
+            self.view._show_alert("Could not delete chats", "\n".join(errors))
 
     def add_documents(self, paths, chat_id=None, *, attach=False):
         chat_id = chat_id or self.chat["id"]

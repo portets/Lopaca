@@ -168,7 +168,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
 
 /* Sidebar and chat list */
 .chat-list-divider {
-    margin: 6px 0;
+    margin: 4px 0;
 }
 .sidebar {
     padding: 4px 0;
@@ -186,7 +186,7 @@ window.lopaca-main, .transcript-scroll, .transcript {
 }
 .workspace-list row {
     border-radius: 8px;
-    margin: 0;
+    margin: 1px;
     padding: 0;
 }
 .workspace-list:drop(active) {
@@ -246,6 +246,8 @@ window.lopaca-main, .transcript-scroll, .transcript {
     margin-right: 8px;
 }
 .main-chat-list {
+    padding-top: 4px;
+    padding-bottom: 4px;
     margin-left: 8px;
     margin-right: 8px;
 }
@@ -285,6 +287,10 @@ window.lopaca-main, .transcript-scroll, .transcript {
 .chat-list-label {
     /* Theme defaults; add overrides here when needed. */
 }
+.chat-list-navigation {
+    min-height: 34px;
+    padding-right: 10px;
+}
 .chat-list-options-button {
     /* Theme defaults; add overrides here when needed. */
 }
@@ -315,7 +321,8 @@ window.lopaca-main, .transcript-scroll, .transcript {
 .message-attachment-button {
     min-width: 0;
     min-height: 0;
-    padding: 2px 5px;
+    padding: 4px 5px;
+    margin: 0;
     font-size: 0.9em;
 }
 .message-attachment-content {
@@ -325,8 +332,8 @@ window.lopaca-main, .transcript-scroll, .transcript {
     border-radius: inherit;
 }
 .markdown-image {
-    min-width: 0;
-    min-height: 0;
+    min-width: 64px;
+    min-height: 64px;
     padding: 0;
 }
 .markdown-image picture {
@@ -1141,7 +1148,7 @@ class ChatWindow(Adw.ApplicationWindow):
         self.connect("map", self._start_date_timer)
         self.connect("map", lambda *_: self.update_first_launch())
         self.connect("unmap", lambda *_: GLib.source_remove(self._date_timer))
-        self.chat_list.add_tick_callback(self._scroll_initial_chat)
+        self.add_tick_callback(self._scroll_initial_chat)
 
     def _start_date_timer(self, *_):
         self._refresh_message_dates()
@@ -1263,37 +1270,15 @@ class ChatWindow(Adw.ApplicationWindow):
         new_chat_button.connect("clicked", lambda *_: self.controller.new_chat())
         top.append(new_chat_button)
         sidebar.append(top)
-        self.chat_list = Gtk.ListBox()
-        self.chat_list.add_css_class("main-chat-list")
-        self.chat_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self.chat_list.set_activate_on_single_click(True)
-        self.chat_list.add_css_class("workspace-list")
-        self.chat_list.connect(
-            "row-activated", lambda _list, row: self.controller.open_chat(row.chat_id)
+        self._chat_stack = Gtk.Stack(
+            transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, vexpand=True,
         )
-        self.chat_list.set_header_func(self._set_chat_header)
-        drop_target = Gtk.DropTarget.new(str, Gdk.DragAction.MOVE)
-        drop_target.connect("enter", self._chat_drag_motion)
-        drop_target.connect("motion", self._chat_drag_motion)
-        drop_target.connect("leave", lambda *_: self._clear_drop_indicator())
-        drop_target.connect("drop", self._chat_drop)
-        self.chat_list.add_controller(drop_target)
-        list_overlay = Gtk.Overlay()
-        list_overlay.add_css_class("chat-list-overlay")
-        list_overlay.set_child(self.chat_list)
-        self._drop_indicator = Gtk.Box()
-        self._drop_indicator.add_css_class("chat-drop-indicator")
-        self._drop_indicator.set_valign(Gtk.Align.START)
-        self._drop_indicator.set_can_target(False)
-        self._drop_indicator.set_visible(False)
-        list_overlay.add_overlay(self._drop_indicator)
-        self.chat_scroll = Gtk.ScrolledWindow()
-        self.chat_scroll.add_css_class("chat-list-scroll")
-        self.chat_scroll.add_css_class("undershoot-top")
-        self.chat_scroll.add_css_class("undershoot-bottom")
-        self.chat_scroll.set_child(list_overlay)
-        self.chat_scroll.set_vexpand(True)
-        sidebar.append(self.chat_scroll)
+        self._chat_lists = {archived: self._build_chat_list(archived) for archived in (False, True)}
+        self._archive_entry = self._chat_navigation_row(archived=True)
+        self._archive_entry.set_visible(False)
+        self._chat_lists[False].append(self._archive_entry)
+        self._chat_lists[True].append(self._chat_navigation_row(archived=False))
+        sidebar.append(self._chat_stack)
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         footer.add_css_class("sidebar-footer")
         usage = Gtk.CenterBox()
@@ -1943,137 +1928,220 @@ class ChatWindow(Adw.ApplicationWindow):
                 return True
         return False
 
-    def show_sidebar(self, chats, active_id):
+    def _build_chat_list(self, archived):
+        chat_list = Gtk.ListBox(
+            selection_mode=Gtk.SelectionMode.SINGLE, activate_on_single_click=True,
+        )
+        chat_list.add_css_class("main-chat-list")
+        chat_list.add_css_class("workspace-list")
+
+        def activate(_list, row):
+            if row.chat_id is None:
+                self._show_chat_list(row.archive_target)
+            else:
+                self.controller.open_chat(row.chat_id)
+
+        chat_list.connect("row-activated", activate)
+        chat_list.set_header_func(self._set_chat_header)
+        drop_target = Gtk.DropTarget.new(str, Gdk.DragAction.MOVE)
+        drop_target.connect("enter", self._chat_drag_motion)
+        drop_target.connect("motion", self._chat_drag_motion)
+        drop_target.connect("leave", lambda *_: self._clear_drop_indicator())
+        drop_target.connect("drop", self._chat_drop)
+        chat_list.add_controller(drop_target)
+        overlay = Gtk.Overlay(child=chat_list)
+        overlay.add_css_class("chat-list-overlay")
+        indicator = Gtk.Box(valign=Gtk.Align.START, can_target=False, visible=False)
+        indicator.add_css_class("chat-drop-indicator")
+        overlay.add_overlay(indicator)
+        scroll = Gtk.ScrolledWindow(child=overlay)
+        for css_class in ("chat-list-scroll", "undershoot-top", "undershoot-bottom"):
+            scroll.add_css_class(css_class)
+        chat_list.scroll = scroll
+        chat_list.drop_indicator = indicator
+        self._chat_stack.add_named(scroll, "archive" if archived else "chats")
+        return chat_list
+
+    def _visible_chat_list(self):
+        return self._chat_lists[self._chat_stack.get_visible_child_name() == "archive"]
+
+    def _show_chat_list(self, archived):
         self._clear_drop_indicator()
+        self._chat_stack.set_visible_child(self._chat_lists[archived].scroll)
+
+    def _chat_navigation_row(self, *, archived):
+        row = Gtk.ListBoxRow(selectable=False)
+        row.add_css_class("chat-list-row")
+        row.chat_id = None
+        row.pinned = False
+        row.archive_target = archived
+        line = Gtk.Box()
+        line.add_css_class("chat-row")
+        line.add_css_class("chat-list-navigation")
+        label = Gtk.Label(label="Archived" if archived else "Back", xalign=0, hexpand=True)
+        label.add_css_class("chat-list-label")
+        if archived:
+            line.append(label)
+            line.append(Gtk.Image(icon_name="go-next-symbolic"))
+            overlay = Gtk.Overlay(child=line)
+            popover = self._chat_options_menu(overlay, (
+                (("Delete Archive", self._confirm_delete_archive),),
+            ))
+            overlay.add_overlay(popover)
+            self._connect_chat_context_menu(row, overlay, popover, popover.popup)
+            row.set_child(overlay)
+        else:
+            line.append(Gtk.Image(icon_name="go-previous-symbolic"))
+            line.append(label)
+            row.set_child(line)
+        return row
+
+    def show_sidebar(self, chats, active_id, *, reveal_active=False):
         signature = (
             self.controller.chat_sort,
             tuple(
-                (chat["id"], chat.get("title", "New chat"), chat.get("pinned", False))
+                (chat["id"], chat.get("title", "New chat"), chat["pinned"], chat["archived"])
                 for chat in chats
             ),
         )
-        if signature == getattr(self, "_sidebar_signature", None):
+        if signature != getattr(self, "_sidebar_signature", None):
+            self._sidebar_signature = signature
+            self._clear_drop_indicator()
             self._dragged_row = None
+            chat_ids = {chat["id"] for chat in chats}
+            self._unseen_chat_activity.intersection_update(chat_ids)
+            for chat_id in self._deferred_command_results.keys() - chat_ids:
+                del self._deferred_command_results[chat_id]
             for row in self._chat_rows:
-                active = row.chat_id == active_id
-                if active:
-                    row.add_css_class("active-chat")
-                    row.remove_css_class("unseen-activity")
-                    self.chat_list.select_row(row)
+                row.get_parent().remove(row)
+            self._chat_rows = []
+            has_archive = any(chat["archived"] for chat in chats)
+            self._archive_entry.set_visible(has_archive)
+            if not has_archive:
+                self._show_chat_list(False)
+            for chat in chats:
+                row = self._chat_list_row(chat)
+                chat_list = self._chat_lists[chat["archived"]]
+                if chat["archived"]:
+                    chat_list.append(row)
                 else:
-                    row.remove_css_class("active-chat")
-            return
-        self._sidebar_signature = signature
-        chat_ids = {chat["id"] for chat in chats}
-        self._unseen_chat_activity.intersection_update(chat_ids)
-        for chat_id in self._deferred_command_results.keys() - chat_ids:
-            del self._deferred_command_results[chat_id]
-        self._chat_rows = []
-        self._dragged_row = None
-        while (child := self.chat_list.get_first_child()) is not None:
-            self.chat_list.remove(child)
+                    chat_list.insert(row, self._archive_entry.get_index())
+                self._chat_rows.append(row)
         active = None
-        for chat in chats:
-            row = Gtk.ListBoxRow()
-            row.add_css_class("chat-list-row")
-            row.chat_id = chat["id"]
-            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-            line.add_css_class("chat-row")
-            pinned = chat.get("pinned", False)
-            row.pinned = pinned
-            if chat["id"] == active_id:
-                row.add_css_class("active-chat")
+        for row in self._chat_rows:
+            if row.chat_id == active_id:
                 active = row
-            elif chat["id"] in self._unseen_chat_activity:
-                row.add_css_class("unseen-activity")
-            label = Gtk.Label(label=chat.get("title", "New chat"), xalign=0)
-            label.add_css_class("chat-list-label")
-            label.set_ellipsize(Pango.EllipsizeMode.END)
-            label.set_hexpand(True)
-            line.append(label)
-            label.set_max_width_chars(28)
-            options_button = Gtk.MenuButton(icon_name="view-more-symbolic")
-            options_button.add_css_class("chat-list-options-button")
-            options_button.add_css_class("chat-options-button")
-            options_button.set_tooltip_text("Chat Options")
-            menu = Gio.Menu()
-            actions = Gio.SimpleActionGroup()
-            choices = (
-                ("Rename Chat", lambda chat_id=chat["id"]: self._rename_chat(chat_id)),
-                (
-                    "Unpin Chat" if pinned else "Pin Chat",
-                    lambda chat_id=chat["id"], value=not pinned: self.controller.set_pinned(
-                        chat_id, value
-                    ),
-                ),
-                ("Open Folder", lambda chat_id=chat["id"]: self.controller.open_folder(chat_id)),
-                ("Add Documents", lambda chat_id=chat["id"]: self._show_document_drop(chat_id)),
-                ("Chat Settings", lambda chat_id=chat["id"]: self._show_settings(chat_id)),
-                ("Delete Chat", lambda chat_id=chat["id"]: self._confirm_delete_chat(chat_id)),
+                row.add_css_class("active-chat")
+                row.remove_css_class("unseen-activity")
+            else:
+                row.remove_css_class("active-chat")
+        for chat_list in self._chat_lists.values():
+            chat_list.select_row(active if active and active.get_parent() == chat_list else None)
+        if active and reveal_active:
+            self._show_chat_list(active.get_parent() == self._chat_lists[True])
+
+    def _chat_list_row(self, chat):
+        chat_id, pinned, archived = chat["id"], chat["pinned"], chat["archived"]
+        row = Gtk.ListBoxRow()
+        row.add_css_class("chat-list-row")
+        row.chat_id = chat_id
+        row.pinned = pinned
+        if chat_id in self._unseen_chat_activity:
+            row.add_css_class("unseen-activity")
+        line = Gtk.Box()
+        line.add_css_class("chat-row")
+        label = Gtk.Label(
+            label=chat.get("title", "New chat"), xalign=0, hexpand=True,
+            ellipsize=Pango.EllipsizeMode.END, max_width_chars=28,
+        )
+        label.add_css_class("chat-list-label")
+        line.append(label)
+        options = Gtk.MenuButton(icon_name="view-more-symbolic", tooltip_text="Chat Options")
+        options.add_css_class("chat-list-options-button")
+        options.add_css_class("chat-options-button")
+        popover = self._chat_options_menu(options, (
+            (
+                ("Rename Chat", lambda: self._rename_chat(chat_id)),
+                ("Unpin Chat" if pinned else "Pin Chat",
+                 lambda: self.controller.set_pinned(chat_id, not pinned)),
+            ),
+            (
+                ("Open Folder", lambda: self.controller.open_folder(chat_id)),
+                ("Add Documents", lambda: self._show_document_drop(chat_id)),
+            ),
+            (
+                ("Chat Settings", lambda: self._show_settings(chat_id)),
+                ("Unarchive" if archived else "Archive Chat",
+                 lambda: self.controller.set_chat_archived(chat_id, not archived)),
+                ("Delete Chat", lambda: self._confirm_delete_chat(chat_id)),
+            ),
+        ))
+        options.set_popover(popover)
+        line.append(options)
+        row.set_child(line)
+        self._connect_chat_context_menu(row, options, popover, options.popup)
+        if pinned or self.controller.chat_sort == "user_selectable":
+            drag_source = Gtk.DragSource.new()
+            drag_source.set_actions(Gdk.DragAction.MOVE)
+            drag_source.connect("prepare", self._prepare_chat_drag)
+            drag_source.connect("drag-begin", self._begin_chat_drag)
+            drag_source.connect("drag-end", self._end_chat_drag)
+            label.add_controller(drag_source)
+            label.set_tooltip_text(
+                "Drag to reorder pinned chats" if pinned else "Drag to reorder chats"
             )
+        return row
+
+    @staticmethod
+    def _chat_options_menu(anchor, sections):
+        menu = Gio.Menu()
+        actions = Gio.SimpleActionGroup()
+        for group, choices in enumerate(sections):
+            section = Gio.Menu()
+            menu.append_section(None, section)
             for index, (title, callback) in enumerate(choices):
-                if index in (0, 2, 4):
-                    section = Gio.Menu()
-                    menu.append_section(None, section)
-                action = Gio.SimpleAction.new(f"option{index}", None)
-                action.connect(
-                    "activate", lambda _action, _parameter, callback=callback: callback()
-                )
+                name = f"option{group}-{index}"
+                action = Gio.SimpleAction.new(name, None)
+                action.connect("activate", lambda _action, _param, call=callback: call())
                 actions.add_action(action)
-                section.append(title, f"chat.option{index}")
-            options_button.insert_action_group("chat", actions)
-            popover = Gtk.PopoverMenu.new_from_model(menu)
-            popover.add_css_class("chat-options-menu")
-            options_button.set_popover(popover)
-            popover.set_halign(Gtk.Align.START)
-            popover.set_has_arrow(False)
-            popover.connect("closed", lambda menu: menu.set_pointing_to(None))
-            line.append(options_button)
-            row.set_child(line)
-            right_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
-            right_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-            right_click.connect(
-                "pressed",
-                lambda gesture, *_: gesture.set_state(Gtk.EventSequenceState.CLAIMED),
+                section.append(title, f"chat.{name}")
+        anchor.insert_action_group("chat", actions)
+        popover = Gtk.PopoverMenu.new_from_model(menu)
+        popover.add_css_class("chat-options-menu")
+        popover.set_halign(Gtk.Align.START)
+        popover.set_has_arrow(False)
+        popover.connect("closed", lambda menu: menu.set_pointing_to(None))
+        return popover
+
+    @staticmethod
+    def _connect_chat_context_menu(row, anchor, popover, popup):
+        gesture = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        gesture.connect(
+            "pressed",
+            lambda gesture, *_: gesture.set_state(Gtk.EventSequenceState.CLAIMED),
+        )
+
+        def open_options(gesture, _count, x, y):
+            success, point = gesture.get_widget().compute_point(
+                anchor, Graphene.Point().init(x, y)
             )
+            if success:
+                rect = Gdk.Rectangle()
+                rect.x, rect.y = round(point.x), round(point.y)
+                rect.width = rect.height = 1
+                popover.set_pointing_to(rect)
+            popup()
 
-            def open_options(gesture, _count, x, y, button=options_button):
-                point = Graphene.Point().init(x, y)
-                success, anchor = gesture.get_widget().compute_point(button, point)
-                if success:
-                    rect = Gdk.Rectangle()
-                    rect.x, rect.y = round(anchor.x), round(anchor.y)
-                    rect.width = rect.height = 1
-                    button.get_popover().set_pointing_to(rect)
-                button.popup()
-
-            right_click.connect("released", open_options)
-            row.add_controller(right_click)
-            self.chat_list.append(row)
-            self._chat_rows.append(row)
-            if pinned or self.controller.chat_sort == "user_selectable":
-                drag_source = Gtk.DragSource.new()
-                drag_source.set_actions(Gdk.DragAction.MOVE)
-                drag_source.connect("prepare", self._prepare_chat_drag, row)
-                drag_source.connect(
-                    "drag-begin",
-                    lambda source, _drag, row=row: source.set_icon(
-                        Gtk.WidgetPaintable.new(row), 0, 0
-                    ),
-                )
-                drag_source.connect("drag-end", self._end_chat_drag)
-                label.add_controller(drag_source)
-                label.set_tooltip_text(
-                    "Drag to reorder pinned chats" if pinned else "Drag to reorder chats"
-                )
-        if active:
-            self.chat_list.select_row(active)
+        gesture.connect("released", open_options)
+        row.add_controller(gesture)
 
     def _scroll_initial_chat(self, _widget, _clock):
-        row = self.chat_list.get_selected_row()
+        chat_list = self._visible_chat_list()
+        row = chat_list.get_selected_row()
         if row is None:
             return False
-        adjustment = self.chat_scroll.get_vadjustment()
+        adjustment = chat_list.scroll.get_vadjustment()
         if row.get_height() <= 0 or adjustment.get_page_size() <= 0:
             return True
         page_size = adjustment.get_page_size()
@@ -2083,16 +2151,27 @@ class ChatWindow(Adw.ApplicationWindow):
         adjustment.set_value(max(adjustment.get_lower(), min(limit, target)))
         return False
 
-    def _set_chat_header(self, row, previous):
+    @staticmethod
+    def _set_chat_header(row, previous):
         divider = None
-        if previous is not None and previous.pinned and not row.pinned:
+        if row.chat_id is None:
+            show_divider = row.archive_target
+        else:
+            show_divider = previous is not None and (
+                previous.chat_id is None or (previous.pinned and not row.pinned)
+            )
+        if show_divider:
             divider = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
             divider.add_css_class("chat-list-divider")
         row.set_header(divider)
 
-    def _prepare_chat_drag(self, _source, _x, _y, row):
+    def _prepare_chat_drag(self, source, _x, _y):
+        row = source.get_widget().get_ancestor(Gtk.ListBoxRow)
         self._dragged_row = row
         return Gdk.ContentProvider.new_for_value(row.chat_id)
+
+    def _begin_chat_drag(self, source, _drag):
+        source.set_icon(Gtk.WidgetPaintable.new(self._dragged_row), 0, 0)
 
     def _end_chat_drag(self, *_):
         self._dragged_row = None
@@ -2101,38 +2180,46 @@ class ChatWindow(Adw.ApplicationWindow):
     def _chat_drop_position(self, y):
         if self._dragged_row is None:
             return None, False
-        rows = [row for row in self._chat_rows if row.pinned == self._dragged_row.pinned]
+        rows = [
+            row for row in self._chat_rows
+            if row.get_parent() == self._dragged_row.get_parent()
+            and row.pinned == self._dragged_row.pinned
+        ]
         for row in rows:
             if y < row.get_allocation().y + row.get_height() / 2:
                 return row, False
         # Empty space below the rows is also a drop area for the final position.
         return (rows[-1], True) if rows else (None, False)
 
-    def _chat_drag_motion(self, _target, _x, y):
+    def _chat_drag_motion(self, target, _x, y):
+        chat_list = self._visible_chat_list()
+        if target is not None and target.get_widget() != chat_list:
+            return Gdk.DragAction(0)
         row, after = self._chat_drop_position(y)
         if row is None:
             return Gdk.DragAction(0)
         # Keep viewport coordinates stable while the list moves under the pointer.
-        self._drag_pointer_y = y - self.chat_scroll.get_vadjustment().get_value()
+        self._drag_pointer_y = y - chat_list.scroll.get_vadjustment().get_value()
         if self._drag_scroll_id is None:
             self._drag_scroll_id = GLib.timeout_add(30, self._scroll_chat_drag)
         top = row.get_allocation().y + (row.get_height() - 3 if after else 0)
-        self._drop_indicator.set_margin_top(max(0, top))
-        self._drop_indicator.set_visible(True)
+        chat_list.drop_indicator.set_margin_top(max(0, top))
+        chat_list.drop_indicator.set_visible(True)
         return Gdk.DragAction.MOVE
 
     def _scroll_chat_drag(self):
         if self._dragged_row is None or self._drag_pointer_y is None:
             self._drag_scroll_id = None
             return False
-        adjustment = self.chat_scroll.get_vadjustment()
+        chat_list = self._visible_chat_list()
+        adjustment = chat_list.scroll.get_vadjustment()
         page_size = adjustment.get_page_size()
-        pinned_height = (
-            sum(row.get_height() for row in self._chat_rows if row.pinned)
-            if self._dragged_row.pinned
-            else None
+        pinned = (
+            [row for row in self._chat_rows if row.pinned and row.get_parent() == chat_list]
+            if self._dragged_row.pinned else []
         )
-        if pinned_height is not None and pinned_height <= page_size:
+        pinned_end = pinned[-1].get_allocation().y + pinned[-1].get_height() if pinned else None
+        if pinned_end is not None and pinned_end <= page_size:
             return True
         edge = min(40, page_size / 3)
         if edge <= 0:
@@ -2145,12 +2232,7 @@ class ChatWindow(Adw.ApplicationWindow):
             return True
         value = adjustment.get_value()
         limit = max(adjustment.get_lower(), adjustment.get_upper() - page_size)
-        if pinned_height is not None:
-            # Include the divider and its spacing, ending before the first unpinned row.
-            pinned_end = next(
-                (row.get_allocation().y for row in self._chat_rows if not row.pinned),
-                pinned_height,
-            )
+        if pinned_end is not None:
             limit = min(limit, pinned_end - page_size)
         next_value = max(adjustment.get_lower(), min(limit, value + step))
         if next_value != value:
@@ -2159,16 +2241,19 @@ class ChatWindow(Adw.ApplicationWindow):
         return True
 
     def _clear_drop_indicator(self):
-        self._drop_indicator.set_visible(False)
+        self._visible_chat_list().drop_indicator.set_visible(False)
         if self._drag_scroll_id is not None:
             GLib.source_remove(self._drag_scroll_id)
             self._drag_scroll_id = None
         self._drag_pointer_y = None
 
-    def _chat_drop(self, _target, chat_id, _x, y):
+    def _chat_drop(self, target, chat_id, _x, y):
         row, after = self._chat_drop_position(y)
         self._clear_drop_indicator()
-        if self._dragged_row is None or chat_id != self._dragged_row.chat_id:
+        if (
+            self._dragged_row is None or chat_id != self._dragged_row.chat_id
+            or target.get_widget() != self._dragged_row.get_parent()
+        ):
             return False
         return self.controller.move_chat(chat_id, row.chat_id, after) if row is not None else False
 
@@ -3237,6 +3322,27 @@ class ChatWindow(Adw.ApplicationWindow):
         return (
             not self.controller.first_launch and not self.controller.optional_features_installed()
         )
+
+    def confirm_hardware_upgrade(self, chosen):
+        if self._model_setup_dialog is not None:
+            return False
+        alert = Adw.AlertDialog(
+            heading="New hardware detected.", body="Would you like to upgrade models?",
+        )
+        alert.add_response("cancel", "Cancel")
+        alert.add_response("yes", "Yes")
+        alert.set_default_response("cancel")
+        alert.set_close_response("cancel")
+        dismiss = Gtk.CheckButton(label="Don't ask again")
+        alert.set_extra_child(dismiss)
+
+        def finished(dialog, result):
+            self._model_setup_dialog = None
+            chosen(dialog.choose_finish(result) == "yes", dismiss.get_active())
+
+        self._model_setup_dialog = alert
+        alert.choose(self, None, finished)
+        return True
 
     def confirm_model_download(self, *, reconfigure=False):
         if self._model_setup_dialog is not None or self.controller.model_setup_busy():
@@ -4353,19 +4459,29 @@ class ChatWindow(Adw.ApplicationWindow):
         settings_dialog.push_subpage(Adw.NavigationPage.new(toolbar, "Global Memories"))
 
     def _confirm_delete_chat(self, chat_id):
-        alert = Adw.AlertDialog(
-            heading="Delete Chat?",
-            body="Delete this chat and its chat folder? This cannot be undone.",
+        self._confirm_chat_deletion(
+            "Delete Chat?", "Delete this chat and its chat folder? This cannot be undone.",
+            "Delete Chat", lambda: self.controller.delete_chat(chat_id),
         )
+
+    def _confirm_delete_archive(self):
+        self._confirm_chat_deletion(
+            "Are you sure?",
+            "Delete all archived chats and their folders? This cannot be undone.",
+            "Delete Archive", self.controller.delete_archive,
+        )
+
+    def _confirm_chat_deletion(self, heading, body, label, delete):
+        alert = Adw.AlertDialog(heading=heading, body=body)
         alert.add_response("cancel", "Cancel")
-        alert.add_response("delete", "Delete Chat")
+        alert.add_response("delete", label)
         alert.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
         alert.set_default_response("cancel")
         alert.set_close_response("cancel")
 
         def confirmed(dialog, result):
             if dialog.choose_finish(result) == "delete":
-                self.controller.delete_chat(chat_id)
+                delete()
 
         alert.choose(self, None, confirmed)
 

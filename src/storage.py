@@ -161,6 +161,9 @@ class ChatStore:
         for key in ("title", "created", "updated", "inference_stats"):
             if key in settings:
                 data[key] = settings[key]
+        if not history:
+            # A running reply may have loaded the chat before it was moved in the sidebar.
+            data["archived"] = settings.get("archived") is True
         path = self.folder(chat_id) / "context.sqlite"
         if history and path.exists():
             with closing(sqlite3.connect(path)) as connection:
