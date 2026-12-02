@@ -4,6 +4,7 @@ import atexit
 import errno
 import hashlib
 import http.client
+import json
 import re
 import shutil
 import socket
@@ -14,6 +15,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, suppress
 from datetime import date
+from functools import partial
 from html import unescape
 from importlib.util import find_spec
 from ipaddress import ip_address
@@ -22,7 +24,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from images import IMAGE_SIZE_LIMIT, supported_image_mimes
@@ -47,6 +49,10 @@ _PAGE_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
 _PAGE_ACCEPT = "text/html, application/xhtml+xml, text/plain"
 _PAGE_CHECK_TIMEOUT = 1.25
 _PAGE_CHECKS = ThreadPoolExecutor(max_workers=5, thread_name_prefix="web-page-check")
+_SEARCH_READ_TIMEOUT = 3
+_SEARCH_PAGE_LIMIT = 3
+_FOCUSED_CHUNK_CHARS = 360
+_SITE_FILTER = re.compile(r"(?:^|\s)site:([a-zA-Z0-9.-]+)(?=\s|$)", re.IGNORECASE)
 _TABLE_RULE = re.compile(r"\|(?:\s*:?-{3,}:?\s*\|)+\s*")
 _PAGE_DATE_FIELDS = {
     "article:published_time": "published_date",
@@ -57,6 +63,12 @@ _PAGE_DATE_FIELDS = {
     "dc.date.modified": "updated_date",
 }
 _WEB_CALLS_PER_REPLY = 8
+_WEB_FINISH = "Stop looking. Answer what you can. Say what you couldn't verify."
+_WEB_EVIDENCE_NOTE = (
+    "These excerpts were read from the linked pages. If they contain the requested wording "
+    "and link, quote and cite them now. Open a page only for evidence missing here."
+)
+_PYPI_JSON_PATH = re.compile(r"/pypi/[\w.-]+(?:/[\w.!+-]+)?/json/?")
 _HEADERS = {
     "Accept": "image/*",
     "User-Agent": "Lopaca (https://github.com/portets/Lopaca)",
@@ -402,9 +414,10 @@ def fetch_web_image(url):
 
 
 def _download_public(
-    url, accept, formats, size_limit, *, standard_ports=False, sample=False, stopped=lambda: False
+    url, accept, formats, size_limit, *, standard_ports=False, sample=False,
+    timeout=_DOWNLOAD_TIMEOUT, stopped=lambda: False,
 ):
-    deadline = monotonic() + (_PAGE_CHECK_TIMEOUT if sample else _DOWNLOAD_TIMEOUT)
+    deadline = monotonic() + (_PAGE_CHECK_TIMEOUT if sample else timeout)
     for _ in range(5):
         if stopped():
             raise InterruptedError("Web request interrupted.")
@@ -471,79 +484,198 @@ def _check_page(url, stopped):
     return "reachable" if sample else "unavailable"
 
 
-class WebSearch:
-    """Keep source titles and the corresponding search query for the current reply."""
+def _result_size(result):
+    return len(json.dumps(result, ensure_ascii=False).encode())
 
-    def __init__(self, stopped):
+
+class WebSearch:
+    """Keep source metadata and cleaned pages for the current reply."""
+
+    def __init__(self, stopped, *, vector_rank=None, context_capacity=None, user_question=""):
         self.stopped = stopped
-        self.sources = {}
+        self.vector_rank = partial(vector_rank, cache={}) if vector_rank else None
+        self.user_question = user_question[:450]
+        self.titles = {}
+        self.pages = {}
+        self.read_excerpts = {}
         self.page_access = {}
         self.avoid_pages = set()
-        self.remaining = _WEB_CALLS_PER_REPLY
+        self.calls_left = _WEB_CALLS_PER_REPLY
+        self.byte_budget = min(8000, max(1800, (context_capacity or 16384) // 2))
+        self.bytes_left = self.byte_budget
 
-    def __call__(self, query="", url=""):
-        if not isinstance(query, str) or not isinstance(url, str):
-            raise ValueError("Supply a search query or a URL as text.")
-        query, url = query.strip(), url.strip()
+    @property
+    def remaining(self):
+        return self.calls_left > 0 and self.bytes_left >= 650
+
+    def _result_budget(self):
+        return min(3200, self.byte_budget * 3 // 4, self.bytes_left) - 96
+
+    def __call__(self, query="", url="", focus="", snippets_only=False):
+        if not all(isinstance(value, str) for value in (query, url, focus)):
+            raise ValueError("Supply a search query, URL, or page focus as text.")
+        if not isinstance(snippets_only, bool):
+            raise ValueError("Set snippets_only to true or false.")
+        query, url, focus = query.strip(), url.strip(), focus.strip()
         if bool(query) == bool(url):
             raise ValueError("Supply either a search query or one URL.")
+        if snippets_only and url:
+            raise ValueError("Use snippets_only with a search query.")
+        if len(focus) > 300:
+            raise ValueError("Use a page focus of at most 300 characters.")
         if self.stopped():
             raise InterruptedError("Web request interrupted.")
         if not self.remaining:
             raise ValueError(
                 "Web lookup limit reached for this reply. Use the evidence already found."
             )
-        self.remaining -= 1
+        self.calls_left -= 1
         try:
-            return self._search(query) if query else self._read(url)
+            result = (
+                self._search(query, focus, snippets_only) if query else self._read(url, focus)
+            )
         except ImportError as exc:
             raise OSError(
                 "Web search libraries could not load. Reinstall Optional Features."
             ) from exc
+        except (OSError, ValueError) as exc:
+            result = {"error": _snippet(str(exc), 300)}
+        if self.stopped():
+            raise InterruptedError("Web request interrupted.")
 
-    def _search(self, query):
+        size = _result_size(result)
+        if size > self._result_budget():
+            result = {"error": "This source could not fit in the remaining web context."}
+            size = _result_size(result)
+        self.bytes_left -= size
+        if not self.remaining:
+            result["research_status"] = _WEB_FINISH
+        return result
+
+    def _search(self, query, focus, snippets_only):
         from ddgs import DDGS
         from ddgs.exceptions import DDGSException
 
         if len(query) > 300:
             raise ValueError("Use a search query of at most 300 characters.")
-        try:
-            # Limit the number of upstream engines contacted on each lookup.
-            found = DDGS(timeout=4).text(query, backend="duckduckgo,brave,yahoo", max_results=8)
-        except DDGSException as exc:
-            raise OSError(
-                "Web search is unavailable or returned no results. Try another query."
-            ) from exc
-        if self.stopped():
-            raise InterruptedError("Web request interrupted.")
-        results, seen = [], set()
-        for item in found:
-            raw_url = item.get("href", "")
-            with suppress(ValueError):
-                parts = urlsplit(raw_url)
-                if (
-                    parts.scheme not in {"http", "https"}
-                    or not parts.hostname or parts.username is not None
-                ):
-                    continue
-                # Keep functional URL parameters while dropping common tracking identifiers.
-                params = "&".join(
-                    part for part in parts.query.split("&")
-                    if not (key := unquote(part.partition("=")[0]).lower()).startswith("utm_")
-                    and key not in {"fbclid", "gclid"}
-                )
-                url = parts._replace(query=params, fragment="").geturl()
-                title = _snippet(item.get("title", ""), 200)
-                snippet = _snippet(item.get("body", ""), 550)
-                if url in seen or not title or len(url) > 2048:
-                    continue
-                seen.add(url)
-                results.append({"title": title, "url": url, "snippet": snippet})
-        results = _diverse_results(results)
-        self._check_results(results)
+        engine = DDGS(timeout=4)
+        options = {"backend": "duckduckgo,brave,yahoo", "max_results": 8}
+        sites = tuple(site.lower().removeprefix("www.") for site in _SITE_FILTER.findall(query))
+        scope = _SITE_FILTER.sub(" ", query).strip()
+        results = []
+        for variant in _search_queries(query, scope, focus):
+            if self.stopped():
+                raise InterruptedError("Web request interrupted.")
+            if not variant:
+                continue
+            with suppress(DDGSException):
+                results = _search_candidates(engine.text(variant, **options), sites)
+            if results:
+                break
+        if not results:
+            raise OSError("Web search is unavailable or returned no results. Try another query.")
         for result in results:
-            self.sources[result["url"]] = (result["title"], query)
-        return {"query": query, "results": results}
+            self.titles[result["url"]] = result["title"]
+        if not snippets_only and (evidence := self._search_evidence(results, scope, focus)):
+            return evidence
+        self._check_results(results)
+        selected = []
+        for result in results:
+            if _result_size({"results": [*selected, result]}) <= self._result_budget():
+                selected.append(result)
+        if not selected:
+            return {"error": "Search results could not fit in the remaining web context."}
+        return {"results": selected}
+
+    def _search_evidence(self, results, query, focus):
+        candidates = [
+            result["url"] for result in results
+            if not urlsplit(result["url"]).path.lower().endswith(".pdf")
+        ][:_SEARCH_PAGE_LIMIT]
+        pages = self._fetch_pages(candidates, focus)
+        # Keep the original question local. Discovery providers receive only
+        # the model's explicit search query.
+        lookup = focus or " ".join(part for part in (query, self.user_question) if part)
+        link_query = f"{query} {focus}" if focus else lookup
+        targets = [url for url in _related_pages(pages, link_query)
+                   if url not in candidates]
+        if targets:
+            pages.update(self._fetch_pages(targets[:2], focus))
+        return self._rank_pages(pages, lookup)
+
+    def _fetch_pages(self, urls, focus):
+        pending = {
+            url: _PAGE_CHECKS.submit(
+                self._load_page, url, self.titles.get(url, ""),
+                focus, timeout=_SEARCH_READ_TIMEOUT,
+            )
+            for url in urls if url not in self.pages
+        }
+        done, unfinished = wait(pending.values(), timeout=_SEARCH_READ_TIMEOUT + 0.25)
+        for future in unfinished:
+            future.cancel()
+        for url, future in pending.items():
+            if future not in done:
+                self.page_access[url] = "slow"
+                continue
+            try:
+                page = future.result()
+            except (OSError, ValueError):
+                self.page_access[url] = "unavailable"
+                continue
+            if page[1]:
+                self._cache_page(url, page)
+            else:
+                self.page_access[url] = "slow" if page[0].get("status") == "timed_out" else (
+                    "unavailable"
+                )
+        return {self.pages[url][0]["url"]: self.pages[url] for url in urls if url in self.pages}
+
+    def _cache_page(self, requested_url, page):
+        url = page[0]["url"]
+        self.pages[requested_url] = self.pages[url] = page
+        self.page_access[requested_url] = self.page_access[url] = "reachable"
+
+    def _rank_pages(self, pages, query):
+        from rag import rank_page_passages
+
+        if not pages:
+            return []
+        chunks = {url: _linked_section(_web_chunks(page[1], query), url, page[2])
+                  for url, page in pages.items()}
+        rows = rank_page_passages(
+            query, chunks, vector_rank=self.vector_rank, stopped=self.stopped,
+        )
+        lines = {url: page[1].splitlines() for url, page in pages.items()}
+        result = {"origin": "fetched_page_text", "note": _WEB_EVIDENCE_NOTE, "evidence": []}
+        evidence, seen, spans = result["evidence"], set(), {}
+        for url, section, first, last, body in rows:
+            meta, _, anchors, _ = pages[url]
+            if body.strip() in seen or any(
+                start <= first <= end for start, end in spans.get(url, ())
+            ):
+                continue
+            # Include an adjacent passage from the same section when it fits.
+            # The matched paragraph may identify a topic and the next give the actual advice.
+            following = next(
+                (end for name, start, end, _ in chunks[url]
+                 if name == section and first < start <= last + 1 and end > last),
+                last,
+            )
+            excerpt = "\n".join(lines[url][first - 1:following])
+            if following > last and len(excerpt.encode()) <= 850:
+                body, last = excerpt, following
+            citation = _section_url(url, section, anchors)
+            entry = {
+                **meta, "url": citation,
+                "excerpt": _format_web_passage(lines[url], section, first, last, body),
+            }
+            if _result_size({**result, "evidence": [*evidence, entry]}) <= self._result_budget():
+                evidence.append(entry)
+                seen.add(body.strip())
+                spans.setdefault(url, []).append((first, last))
+                self.pages[citation] = pages[url]
+        return result if evidence else None
 
     def _check_results(self, results):
         pending = {
@@ -572,26 +704,105 @@ class WebSearch:
             else:
                 self.avoid_pages.discard(url)
 
-    def _read(self, url):
+    def _read(self, url, focus):
+        if url in self.pages:
+            page = self.pages[url]
+        else:
+            if url in self.avoid_pages and self.page_access[url] == "unavailable":
+                return {
+                    "url": url, "status": self.page_access[url],
+                    "error": "The page failed the quick check. Read a reachable result instead.",
+                }
+            page = self._load_page(url, self.titles.get(url, ""), focus, timeout=8)
+            if not page[1]:
+                return page[0]
+            self._cache_page(url, page)
+        meta, text, anchors, _ = page
+        result = {**meta, "excerpt": "", "status": "no_query_match"}
+        if fragment := urlsplit(url).fragment:
+            result["url"] = f"{urldefrag(meta['url'])[0]}#{fragment}"
+        budget = self._result_budget() - _result_size(result)
+        excerpt, matched, section_url = _page_excerpt(
+            result["url"], text, anchors, focus, budget=min(budget, 2000),
+            vector_rank=self.vector_rank, stopped=self.stopped,
+        )
+        result.update(excerpt=excerpt, url=section_url)
+        if matched:
+            del result["status"]
+        if focus and excerpt:
+            previous = self.read_excerpts.get(section_url)
+            self.read_excerpts[section_url] = excerpt
+            if excerpt == previous:
+                result = {
+                    "url": section_url, "status": "same_passages",
+                    "note": "Passages already returned. Use them or follow a relevant link.",
+                }
+        if focus and (not matched or not urlsplit(section_url).fragment):
+            links = _related_pages({meta["url"]: page}, focus)[:2]
+            if links and _result_size({**result, "related_links": links}) <= self._result_budget():
+                result["related_links"] = links
+        return result
+
+    def _load_page(self, url, title, focus, *, timeout):
         from trafilatura import extract, load_html
 
-        if url in self.avoid_pages:
-            return {
-                "url": url, "status": self.page_access[url],
-                "error": "The page failed the quick check. Read a reachable result instead.",
-            }
-        title, query = self.sources.get(url, ("", ""))
+        parts = urlsplit(url)
+        pypi = (
+            parts.scheme == "https" and parts.hostname == "pypi.org"
+            and _PYPI_JSON_PATH.fullmatch(parts.path)
+        )
         try:
             url, headers, data = _download_public(
-                url, _PAGE_ACCEPT, _PAGE_TYPES, _PAGE_SIZE_LIMIT,
-                standard_ports=True, stopped=self.stopped,
+                url, "application/json" if pypi else _PAGE_ACCEPT,
+                {"application/json"} if pypi else _PAGE_TYPES, _PAGE_SIZE_LIMIT,
+                standard_ports=True, timeout=timeout, stopped=self.stopped,
             )
         except TimeoutError:
             return {
                 "url": url, "status": "timed_out",
                 "error": "The page timed out. Try another source.",
-            }
+            }, "", {}, ()
         result = {"title": title or urlsplit(url).hostname, "url": url}
+        anchors, links = {}, ()
+        if pypi:
+            metadata = json.loads(data)
+            try:
+                info = metadata["info"]
+                result["title"] = f"{info['name']} {info['version']} on PyPI"
+                wheels = [
+                    item["filename"] for item in metadata["urls"]
+                    if item["filename"].endswith(".whl")
+                ]
+                dependencies = [
+                    spec for spec in info.get("requires_dist") or []
+                    if not re.fullmatch(r""".*;\s*extra == ['"][^'"]+['"]""", spec)
+                ]
+            except (AttributeError, KeyError, TypeError) as exc:
+                raise ValueError("The PyPI metadata could not be read.") from exc
+            # Ignore descriptions and old releases. Report package metadata and
+            # list the artifacts most relevant to the requested platform.
+            terms = set(re.findall(r"[a-z0-9]+", focus.lower()))
+            wheels.sort(key=lambda name: -len(
+                terms.intersection(re.findall(r"[a-z0-9]+", name.lower()))
+            ))
+            lines = [
+                f"Requires-Python: {info.get('requires_python') or 'Not declared'}",
+                f"Wheels ({len(wheels)} total):", *wheels[:10],
+                "Requires-Dist (base install):", *(dependencies or ["None declared"]),
+            ]
+            result.update(excerpt="", truncated=True)
+            selected = []
+            for line in lines:
+                excerpt = "\n".join([*selected, line])
+                if _result_size({**result, "excerpt": excerpt}) > self._result_budget():
+                    break
+                result["excerpt"] = excerpt
+                selected.append(line)
+            else:
+                if len(wheels) <= 10:
+                    del result["truncated"]
+            # The public JSON endpoint already supplies only the fields needed here.
+            return result, "", anchors, links
         if headers.get_content_type() == "text/plain":
             charset = headers.get_content_charset() or "utf-8"
             try:
@@ -605,21 +816,17 @@ class WebSearch:
                 if page_title := _snippet(tree.findtext(".//title", ""), 200):
                     result["title"] = page_title
                 result.update(_page_dates(tree))
+                anchors, links = _page_links(tree, url)
                 text = extract(
                     tree, url=url, output_format="markdown", favor_precision=True,
-                    include_comments=False, deduplicate=True,
+                    include_comments=False, include_links=True, deduplicate=True,
                 )
         if not text or not text.strip():
             return {
                 **result, "status": "unreadable",
                 "error": "No main page text was extracted. Try another source.",
-            }
-        excerpt, matched = _page_excerpt(text, query)
-        result["excerpt"] = excerpt
-        if not matched:
-            result["status"] = "no_query_match"
-            result["note"] = "The cleaned text did not match the search terms. This is a preview."
-        return result
+            }, "", anchors, links
+        return result, text, anchors, links
 
 
 def _page_dates(tree):
@@ -635,75 +842,255 @@ def _page_dates(tree):
     return dates
 
 
-def _page_excerpt(text, query):
-    from rag import _chunks, _literal_terms, _query_literals
+def _heading_key(title):
+    return " ".join(re.findall(r"\w+", re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", title).casefold()))
+
+
+def _page_links(tree, url):
+    anchors = {}
+    for heading in tree.xpath("//h1 | //h2 | //h3 | //h4 | //h5 | //h6"):
+        parent = heading.getparent()
+        target = heading.get("id")
+        if not target:
+            target = next(iter(heading.xpath("./a[starts-with(@href, '#')]/@href")), "")[1:]
+        if not target and parent.tag == "section":
+            target = parent.get("id")
+        if target:
+            title = _heading_key("".join(heading.itertext()))
+            if title:
+                # Documentation generators can use a separate target right
+                # before a heading for links from other chapters.
+                aliases = [target]
+                previous = heading.getprevious()
+                if (
+                    parent.tag == "section" and previous is not None and previous.tag == "span"
+                    and (alternate := previous.get("id"))
+                ):
+                    aliases.append(alternate)
+                anchors.setdefault(title, []).append(aliases)
+    links = {}
+    host = urlsplit(url).hostname
+    nodes = tree.xpath("//main//a[@href] | //article//a[@href]") or tree.xpath("//body//a[@href]")
+    for node in nodes:
+        with suppress(ValueError):
+            dest = urljoin(url, node.get("href"))
+            parts = urlsplit(dest)
+            if (
+                len(dest) <= 600 and parts.scheme in {"http", "https"}
+                and parts.hostname == host and parts.username is None
+                and urldefrag(dest)[0] != urldefrag(url)[0]
+                and Path(parts.path).suffix.lower() not in {
+                    ".pdf", ".zip", ".gz", ".svg", ".jpg", ".png",
+                }
+            ):
+                label = " ".join("".join(node.itertext()).split())[:160]
+                if label:
+                    parent = node.getparent()
+                    context = (
+                        " ".join("".join(parent.itertext()).split())[:500]
+                        if parent is not None and parent.tag in {"p", "li", "td"} else ""
+                    )
+                    links.setdefault(dest, (label, context))
+    return anchors, tuple(links.items())
+
+
+def _related_pages(pages, query):
+    from rag import _query_literals
 
     terms = _query_literals(query)
-    if not terms:
-        return text[:3600], True
-    chunks = list(_chunks(text, "page.md", 1000, 0))
-    scores = [
-        len(terms & _literal_terms(section + "\n" + body)) for section, _, _, body in chunks
-    ]
-    best = sorted(range(len(chunks)), key=scores.__getitem__, reverse=True)[:3]
-    if not any(scores):
-        return text[:3600], False
+    scores = {}
+    for _, _, _, links in pages.values():
+        for url, (label, context) in links:
+            parts = urlsplit(url)
+            clue = " ".join((label, parts.path.rsplit("/", 1)[-1], parts.fragment))
+            direct = len(terms & _query_literals(clue))
+            nearby = len(terms & _query_literals(context)) if parts.fragment else 0
+            anchor_terms = _query_literals(re.sub(r"[-_]", " ", parts.fragment))
+            # A section with a matching title/anchor is more promising than
+            # a generic navigation page mentioning the same product.
+            section_hits = terms & (anchor_terms | _query_literals(label)) if parts.fragment else ()
+            score = 2 * direct + min(nearby, 3) + min(len(section_hits) * 2, 4)
+            if score >= 3:
+                scores[url] = max(score, scores.get(url, 0))
+    return sorted(scores, key=scores.get, reverse=True)
 
-    # Trafilatura emits Markdown tables. Restore their column headings when the
-    # highest-scoring chunk starts further down a table.
+
+def _section_url(url, section, anchors):
+    name = _heading_key(section.rsplit(" > ", 1)[-1])
+    headings = anchors.get(name, [])
+    return (
+        f"{urldefrag(url)[0]}#{quote(headings[0][0], safe='-._~:')}"
+        if len(headings) == 1 else url
+    )
+
+
+def _linked_section(chunks, url, anchors):
+    fragment = unquote(urlsplit(url).fragment)
+    if not fragment:
+        return chunks
+    titles = {
+        title for title, headings in anchors.items()
+        if len(headings) == 1 and fragment in headings[0]
+    }
+    return [
+        chunk for chunk in chunks
+        if _heading_key(chunk[0].rsplit(" > ", 1)[-1]) in titles
+    ] or chunks
+
+
+def _web_chunks(text, query, budget=2000):
+    from rag import _chunks
+
+    return list(_chunks(text, "page.md", min(_FOCUSED_CHUNK_CHARS if query else 600, budget), 80))
+
+
+def _format_web_passage(lines, section, first, last, body):
+    # Very long extracted paragraphs are indexed as multiple chunks with the
+    # same line number. Restore the whole paragraph when it fits the result.
+    if first == last or len(lines[first - 1]) > _FOCUSED_CHUNK_CHARS:
+        original = "\n".join(lines[first - 1:last])
+        if len(original.encode()) <= 850:
+            body = original
+    # Trafilatura emits Markdown tables. Include the original column headings
+    # when the selected passage starts later in the table.
+    if lines[first - 1].lstrip().startswith("|"):
+        for j in range(first - 1, 0, -1):
+            line = lines[j].strip()
+            if not line.startswith("|"):
+                break
+            if _TABLE_RULE.fullmatch(line) and lines[j - 1].lstrip().startswith("|"):
+                header = lines[j - 1] + "\n"
+                if j != first - 1:
+                    header += line + "\n"
+                if len(header) <= 400:
+                    body = header + body
+                break
+    if section and not body.lstrip().startswith("#"):
+        body = f"Section: {section.rsplit(' > ', 1)[-1][:160]}\n\n" + body
+    return body.strip()
+
+
+def _page_excerpt(url, text, anchors, query, *, budget, vector_rank, stopped):
+    from rag import _query_literals, rank_page_passages
+
+    terms = _query_literals(query)
+    chunks = _linked_section(_web_chunks(text, query, budget), url, anchors)
+    ranked = (
+        rank_page_passages(query, {url: chunks}, vector_rank=vector_rank, stopped=stopped)
+        if terms else []
+    )
+    if stopped():
+        raise InterruptedError("Web request interrupted.")
     lines = text.splitlines()
-    excerpts, remaining = [], 3600
-    for i in best:
-        if scores[i] == 0:
+    excerpts, seen, citation = [], set(), url
+    fallback = ((url, section, first, last, body) for section, first, last, body in chunks[:2])
+    for _, section, first, last, body in ranked or fallback:
+        body = _format_web_passage(lines, section, first, last, body)
+        if body in seen:
             continue
-        section, first, _, body = chunks[i]
-        if lines[first - 1].lstrip().startswith("|"):
-            for j in range(first - 1, 0, -1):
-                line = lines[j].strip()
-                if not line.startswith("|"):
-                    break
-                if _TABLE_RULE.fullmatch(line) and lines[j - 1].lstrip().startswith("|"):
-                    header = lines[j - 1] + "\n"
-                    if j != first - 1:
-                        header += line + "\n"
-                    if len(header) <= 400:
-                        body = header + body
-                    break
-        if section and not body.lstrip().startswith("#"):
-            body = f"Section: {section[:200]}\n\n" + body
-        body = body.strip()
-        if len(body) <= remaining:
-            excerpts.append((i, body))
-            remaining -= len(body) + 2
-    return "\n\n".join(body for _, body in sorted(excerpts)), True
+        cost = len(json.dumps(body, ensure_ascii=False).encode()) - 2 + (4 if excerpts else 0)
+        if not excerpts:
+            section_url = _section_url(url, section, anchors)
+            cost += len(section_url.encode()) - len(url.encode())
+        if cost <= budget:
+            if not excerpts:
+                citation = section_url
+            excerpts.append((first, body))
+            seen.add(body)
+            budget -= cost
+    excerpt = "\n\n".join(body for _, body in sorted(excerpts, key=lambda entry: entry[0]))
+    return excerpt, bool(excerpt and (ranked or not terms)), citation
 
 
 def _snippet(text, limit):
     return " ".join(unescape(re.sub(r"<[^>]+>", " ", text)).split())[:limit]
 
 
+def _search_queries(query, scope, focus):
+    from rag import _terms
+
+    yield query
+    terms = _terms(scope)
+    focus_terms = set(_terms(focus))
+    concise = " ".join(terms) if '"' in scope else scope
+    if len(terms) > 8:
+        # Keep the subject and prioritize versions, platforms, and focus terms.
+        ranked = sorted(
+            terms[3:],
+            key=lambda term: (any(char.isdigit() for char in term), term in focus_terms),
+            reverse=True,
+        )
+        selected = set(terms[:3] + ranked[:5])
+        concise = " ".join(term for term in terms if term in selected)
+    seen = {query.casefold()}
+    if concise and concise.casefold() not in seen:
+        yield concise
+        seen.add(concise.casefold())
+    if len(terms) > 6:
+        detail = next(
+            (term for term in reversed(terms[2:]) if any(ch.isdigit() for ch in term)), "",
+        )
+        tail = [term for term in terms[2:] if not any(ch.isdigit() for ch in term)]
+        description = sorted(tail, key=lambda term: term in focus_terms, reverse=True)[:2]
+        compact = " ".join(terms[:2] + description + ([detail] if detail else []))
+        if compact.casefold() not in seen:
+            yield compact
+
+
+def _search_candidates(found, sites):
+    results, seen = [], set()
+    for item in found:
+        raw_url = item.get("href", "")
+        with suppress(ValueError):
+            parts = urlsplit(raw_url)
+            if (
+                parts.scheme not in {"http", "https"}
+                or not parts.hostname or parts.username is not None
+                or (sites and not any(
+                    parts.hostname == site or parts.hostname.endswith("." + site)
+                    for site in sites
+                ))
+            ):
+                continue
+            # Keep functional URL parameters while dropping common tracking identifiers.
+            params = "&".join(
+                part for part in parts.query.split("&")
+                if not (key := unquote(part.partition("=")[0]).lower()).startswith("utm_")
+                and key not in {"fbclid", "gclid"}
+            )
+            url = parts._replace(query=params, fragment="").geturl()
+            title = _snippet(item.get("title", ""), 200)
+            snippet = _snippet(item.get("body", ""), 280)
+            if url in seen or not title or len(url) > 600:
+                continue
+            seen.add(url)
+            results.append({"title": title, "url": url, "snippet": snippet})
+    return _diverse_results(results)[:4]
+
+
 def _diverse_results(results):
     """Preserve provider order and give alternative sources room on the shortlist."""
-    selected, deferred, fingerprints = [], [], []
-    for result in results:
+    ranked, fingerprints = [], []
+    for rank, result in enumerate(results):
         host = urlsplit(result["url"]).hostname.removeprefix("www.")
-        words = set(re.findall(r"\w+(?:[.-]\w+)*", result["title"].casefold()))
-        identifiers = {word for word in words if any(char.isdigit() for char in word)}
-        snippet = result["snippet"].casefold()
-        for old_host, old_words, old_ids, old_snippet in fingerprints:
-            if identifiers != old_ids:
+        title, snippet = (
+            set(re.findall(r"\w+(?:[.-]\w+)*", result[field].casefold()))
+            for field in ("title", "snippet")
+        )
+        identifiers = {word for word in title | snippet if any(char.isdigit() for char in word)}
+        penalty = 0
+        for old_host, old_title, old_snippet, old_ids in fingerprints:
+            if identifiers != old_ids or len(snippet & old_snippet) < 6:
                 continue
-            identical_text = len(snippet) >= 80 and snippet == old_snippet and words == old_words
-            shared = len(words & old_words)
-            similar_title = words == old_words or (
-                shared >= 4 and shared >= 0.75 * len(words | old_words)
-            )
-            if identical_text or (host == old_host and similar_title):
-                deferred.append(result)
+            if (
+                len(title & old_title) < 0.85 * len(title | old_title)
+                or len(snippet & old_snippet) < 0.85 * len(snippet | old_snippet)
+            ):
+                continue
+            if host == old_host:
+                penalty = len(results)
                 break
-        else:
-            selected.append(result)
-            fingerprints.append((host, words, identifiers, snippet))
-            if len(selected) == 5:
-                break
-    return (selected + deferred)[:5]
+            penalty = 2
+        fingerprints.append((host, title, snippet, identifiers))
+        ranked.append((rank + penalty, penalty, rank))
+    return [results[rank] for _, _, rank in sorted(ranked)[:5]]

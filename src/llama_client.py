@@ -45,6 +45,7 @@ _KNOWLEDGE_REFERENCES = re.compile(
     r"<lopaca-knowledge-references>.*?</lopaca-knowledge-references>", re.DOTALL
 )
 _KNOWLEDGE_EXCERPT_SEPARATOR = "\n\n---\n\n[Source: Knowledge pack:"
+_OMITTED_TOOL_RESULT = json.dumps({"notice": "This earlier result was omitted to free context."})
 
 
 def _tool_call_text(text):
@@ -411,6 +412,13 @@ class LlamaClient:
             boundary = 1
             remaining, prompt = measure(boundary)
             full = remaining
+            if capacity - full >= self._context_headroom(capacity):
+                # The previous request included temporary RAG and tool exchanges.
+                # Keep the stable history when it already has sufficient free space.
+                self.last_context_used = full
+                if on_usage:
+                    on_usage(full)
+                return 0
             if full > target:
                 boundaries = [i for i in range(2, len(messages)) if messages[i]["role"] == "user"]
                 boundaries.append(len(messages))
@@ -502,7 +510,7 @@ class LlamaClient:
             })
 
     def _fit_context(self, body, stopped):
-        """Roll complete old exchanges in batches; never trim the current task/tool chain."""
+        """Roll old exchanges and compact oversized results without breaking tool pairs."""
         capacity = self.context_capacity
         if not capacity:
             return
@@ -586,6 +594,23 @@ class LlamaClient:
                 self.trimmed_knowledge_context = ""
             current["content"] = original + suffix[: block.start()] + suffix[block.end() :]
             size = count()
+        if size > hard_ceiling:
+            # Keep the calls and their IDs, including completed actions that must not be replayed.
+            # Dropping the largest payloads first preserves more of the other evidence.
+            tool_results = sorted(
+                (
+                    (len(content), index)
+                    for index, message in enumerate(messages)
+                    if message["role"] == "tool"
+                    and len(content := message.get("content") or "") > len(_OMITTED_TOOL_RESULT)
+                ),
+                reverse=True,
+            )
+            for _, index in tool_results:
+                messages[index] = {**messages[index], "content": _OMITTED_TOOL_RESULT}
+                size = count()
+                if size <= ceiling:
+                    break
         if size > hard_ceiling:
             raise ValueError(
                 f"The current request needs {size} tokens, but only {hard_ceiling} are "
@@ -751,6 +776,7 @@ class LlamaClient:
         can_view_memories=None,
         on_tool_dependency=None,
         can_search_web=None,
+        web_vector_rank=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
         warned_dependencies = set()
@@ -788,7 +814,10 @@ class LlamaClient:
             self._context_user_content = context_user_content
             self.trimmed_knowledge_context = None
             self._context_retry = self._context_expanding = expand_context
-            web_search = WebSearch(stopped)
+            web_search = WebSearch(
+                stopped, vector_rank=web_vector_rank, context_capacity=self.context_capacity,
+                user_question=context_user_content or "",
+            )
 
             def web_enabled():
                 return bool(can_search_web and can_search_web() and web_search_available())
@@ -812,9 +841,12 @@ class LlamaClient:
             continuations = 0
             turn = 0
             reviews = []
+            previous_search = None
+            repeated_search = False
             while turn <= self.settings.max_tool_rounds:
                 if stopped():
                     return answer, reasoning, None
+                final_turn = repeated_search or turn == self.settings.max_tool_rounds
                 self._context_tools = tools = available_tools()
                 prefix = answer
                 seed = secrets.randbelow(2**32 - 1)
@@ -829,7 +861,7 @@ class LlamaClient:
                     on_stats,
                     on_notice,
                     thinking,
-                    turn == self.settings.max_tool_rounds,
+                    final_turn,
                     tools,
                     seed,
                     reviews=reviews,
@@ -886,9 +918,10 @@ class LlamaClient:
                     continue
                 if error or stopped() or not calls:
                     return answer, reasoning, error
-                if turn == self.settings.max_tool_rounds:
+                if final_turn:
                     return answer, reasoning, TOOL_LIMIT_ERROR
                 turn += 1
+                round_start = len(history)
                 history.append(
                     {
                         "role": "assistant",
@@ -966,6 +999,22 @@ class LlamaClient:
                     history.append(tool_message)
                     if name == "review_file" and (path := json.loads(output).get("path")):
                         reviews.append((tool_message, path))
+                # A repeated read-only search with identical results adds no evidence.
+                # Finish the answer instead of letting a stalled search fill context.
+                search = None
+                if all(call["function"]["name"] == "search_files" for call in calls):
+                    search = sorted(
+                        (
+                            json.dumps(json.loads(call["function"]["arguments"] or "{}"),
+                                       sort_keys=True),
+                            message["content"],
+                        )
+                        for call, message in zip(calls, history[round_start + 1:], strict=True)
+                    )
+                repeated_search = search is not None and search == previous_search
+                previous_search = search
+                if repeated_search:
+                    del history[round_start:]
                 answer = memory_review(answer)[0].rstrip()
                 if answer:
                     answer += "\n\n"
@@ -992,9 +1041,8 @@ class LlamaClient:
         thinking = thinking or {}
         if final_turn:
             notice = (
-                "The tool-call limit for this reply has been reached. No more tools "
-                "are available. Finish the user's request using the evidence already "
-                "collected. Do not emit tool calls or plan more searches. If essential "
+                "Finish the user's request now using the evidence and tool results "
+                "already collected. Do not call tools or plan more searches. If essential "
                 "details remain unverified, explain that briefly without inventing them."
             )
             # Keep the cached system/history prefix and template-required role order intact.

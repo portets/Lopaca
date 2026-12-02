@@ -234,7 +234,7 @@ def strip_prose_wrappers(text):
     for match in tags:
         closing, name = match[1], match[2].lower()
         if (
-            name in {"note", "reference", "sub", "sup", "ins"}
+            name in {"note", "summary", "reference", "sub", "sup", "ins"}
             or match[0].rstrip().endswith("/>")
             or any(start <= match.start() < end for start, end in protected)
         ):
@@ -537,8 +537,8 @@ def prose_blocks(text):
             ):
                 index += 1
                 content.append(following[1])
-            kind = "note" if content[0] == "[!NOTE]" else "quote"
-            value = "\n".join(content[1:] if kind == "note" else content)
+            kind = {"[!NOTE]": "note", "[!SUMMARY]": "summary"}.get(content[0], "quote")
+            value = "\n".join(content if kind == "quote" else content[1:])
         elif item:
             indent, marker, content = item.groups()
             task = re.match(r"\[([ xX])\]\s*(.*)", content)
@@ -1065,6 +1065,18 @@ class MarkdownText(Gtk.Box):
             text,
             flags=re.DOTALL | re.IGNORECASE,
         )
+        if "<summary>" in text.lower():
+            text = re.sub(
+                r"^ {0,3}<summary>[ \t\r\n]*(.*?)"
+                + (r"(?:</summary>|\Z)" if self.streaming else r"</summary>"),
+                lambda match: (
+                    "\n\n> [!SUMMARY]\n"
+                    + "\n".join("> " + line for line in match[1].strip().splitlines())
+                    + "\n\n"
+                ),
+                text,
+                flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
+            )
         # Hide an unfinished wrapper while its contents are streaming.
         text = re.sub(r"(?im)^\s*</?reference>\s*$", "", text)
         text, notes = markdown_footnotes(text)
@@ -1189,19 +1201,20 @@ def render_markdown_block(
             widget = append_code_block(None, value)[0]
         else:
             widget.scroll.get_child().get_child().set_text(value)
-    elif kind in ("quote", "note"):
+    elif kind in ("quote", "note", "summary"):
         if widget is None:
             widget = Gtk.Frame()
             content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             content.add_css_class("markdown-quote-content")
-            title = Gtk.Label(label="Note:" if kind == "note" else "Quote:", xalign=0)
+            title = Gtk.Label(label={"note": "Note:", "summary": "Summary:"}.get(kind, "Quote:"),
+                              xalign=0)
             title.add_css_class("dim-label")
             body = MarkdownText(images=images)
-            if kind == "quote":
+            if kind != "note":
                 header = Gtk.Box()
                 title.set_hexpand(True)
                 header.append(title)
-                copy_button = text_copy_button("Copy quote", lambda: body._source_text)
+                copy_button = text_copy_button(f"Copy {kind}", lambda: body._source_text)
                 copy_button.add_css_class("block-copy-button")
                 header.append(copy_button)
                 content.append(header)

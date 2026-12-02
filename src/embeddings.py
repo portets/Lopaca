@@ -556,6 +556,102 @@ class _EmbeddingSession:
             return rows
         return _rank_vectors(db, query, vector, rows, scope, limit, excluded, stopped)
 
+    def rank_web(self, db, query, rows, *, limit, stopped, cache=None):
+        """Score a small batch interactively, sharing the normal document denoiser."""
+        if not self.ready or stopped():
+            return rows
+        cache = {} if cache is None else cache
+        candidates = {row[0]: row[2][:240] + "\n" + row[3] for row in rows}
+        count, = db.execute("SELECT passages FROM retrieval_stats").fetchone()
+        if count <= 8:
+            sample = db.execute("SELECT rowid,section,body FROM chunk_content").fetchall()
+        else:
+            # Sample across the page, including passages without headings.
+            sample = []
+            sample_size = 8 - len(candidates)
+            for i in range(sample_size):
+                position = i * (count - 1) // max(1, sample_size - 1)
+                row = db.execute(
+                    "SELECT rowid,section,body FROM chunk_content ORDER BY rowid LIMIT 1 OFFSET ?",
+                    (position,),
+                ).fetchone()
+                if row:
+                    sample.append(row)
+        for row_id, section, body in sample:
+            candidates.setdefault(row_id, section[:240] + "\n" + body[:550])
+        if not candidates:
+            return rows
+        vectors = self._web_vectors([_QUERY + query, *candidates.values()], cache, stopped)
+        if vectors is None:
+            return rows
+        query_vector, *vectors = vectors
+        terms = _query_literals(query)
+        coverage = max(
+            (len(terms & _literal_terms(row[2] + "\n" + row[3])) for row in rows), default=0
+        )
+        if (
+            count > 8 and coverage < min(len(terms), 2)
+            and all(math.sumprod(query_vector, vector) < 0.55 for vector in vectors)
+        ):
+            # Browse headings only when both the keyword shortlist and the
+            # initial semantic sample came up short.
+            added = {}
+            for row_id in self._web_heading_matches(db, query, cache, stopped):
+                if row_id not in candidates:
+                    section, body = db.execute(
+                        "SELECT section,body FROM chunk_content WHERE rowid=?", (row_id,)
+                    ).fetchone()
+                    added[row_id] = section[:240] + "\n" + body[:550]
+            if added and (extra := self._web_vectors(list(added.values()), cache, stopped)):
+                candidates.update(added)
+                vectors.extend(extra)
+        db.execute("CREATE TEMP TABLE rag_vectors (id INTEGER PRIMARY KEY, vector BLOB)")
+        db.executemany(
+            "INSERT INTO rag_vectors VALUES (?,?)",
+            (
+                (row_id, struct.pack(f"<{len(vector)}f", *vector))
+                for row_id, vector in zip(candidates, vectors, strict=True)
+            ),
+        )
+        return _rank_vectors(db, query, query_vector, rows, "documents", limit, (), stopped)
+
+    def _web_heading_matches(self, db, query, cache, stopped):
+        headings = db.execute(
+            "SELECT section,min(id) FROM passages WHERE section!='' "
+            "GROUP BY section ORDER BY min(id)"
+        ).fetchall()
+        if len(headings) < 4:
+            return []
+        if len(headings) > 32:
+            headings = [headings[i * (len(headings) - 1) // 31] for i in range(32)]
+        texts = [section[-120:] for section, _ in headings]
+        vectors = self._web_vectors([_QUERY + query, *texts], cache, stopped, timeout=0.8)
+        if vectors is None:
+            return []
+        query_vector, *vectors = vectors
+        ranked = sorted(
+            ((math.sumprod(query_vector, vector), row_id)
+             for vector, (_, row_id) in zip(vectors, headings, strict=True)),
+            reverse=True,
+        )
+        return [row_id for score, row_id in ranked[:3] if score >= 0.43]
+
+    def _web_vectors(self, texts, cache, stopped, *, timeout=0.65):
+        if stopped():
+            return None
+        missing = [text for text in dict.fromkeys(texts) if text not in cache]
+        if missing:
+            if not self._inference.acquire(blocking=False):
+                return None
+            try:
+                vectors = self._embed(missing, timeout=timeout)
+                cache.update(zip(missing, vectors, strict=True))
+            except (OSError, HTTPException, KeyError, TypeError, ValueError):
+                return None
+            finally:
+                self._inference.release()
+        return [cache[text] for text in texts] if not stopped() else None
+
     def query_vector(self, query, *, for_thinking=False):
         if self._stopped.is_set() or not query.strip():
             return None

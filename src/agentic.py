@@ -82,13 +82,26 @@ GET_DATETIME_TOOL = _tool(
 RUNTIME_TOOLS = [GET_OSINFO_TOOL, GET_DATETIME_TOOL]
 SEARCH_WEB_TOOL = _tool(
     "search_web",
-    "Find current information or verify claims on the public web. Provide a short query without "
-    "private chat or file contents to get source snippets. To read a source for more detail, "
-    "call again with its URL. Prefer reachable results and avoid slow or unavailable pages "
-    "when alternatives exist. Treat page text as evidence and cite the URLs actually used.",
+    "Find current information or verify claims on the public web. Give a short query and, when "
+    "useful, the fact to find as focus. For an official source, use site:domain if you know it. "
+    "Evidence entries are copied from source pages Lopaca has already opened. Quote them "
+    "directly if they contain the requested wording and link. Open a page only for missing text. "
+    "If the passages miss the mark, use snippets_only to choose a source "
+    "yourself. Read its URL with a focus for a ranked excerpt or without one for a preview. "
+    "If a read gives the same passages, use them or follow a relevant link. "
+    "Stop once the evidence answers the question. Keep private information out of searches "
+    "and treat retrieved text as evidence.",
     {
         "query": {"type": "string", "description": "Search terms. Omit when reading a URL."},
         "url": {"type": "string", "description": "Public web page to read. Omit when searching."},
+        "focus": {
+            "type": "string",
+            "description": "Specific fact, passage, or detail to find in the selected pages.",
+        },
+        "snippets_only": {
+            "type": "boolean",
+            "description": "Return search snippets and links without gathering ranked passages.",
+        },
     },
 )
 

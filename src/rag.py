@@ -1574,6 +1574,7 @@ def _rank(
     require_identifiers=False,
     split_compounds=False,
     fts=None,
+    include_neighbors=True,
 ):
     terms = _terms(query)
     extra = [term for term in _terms(expansion) if term not in terms]
@@ -1856,7 +1857,10 @@ def _rank(
                 if is_code
                 else context_limit
             )
-            contexts[context_key] = _document_context(connection, candidates[rowid], limit)
+            contexts[context_key] = (
+                _document_context(connection, candidates[rowid], limit)
+                if include_neighbors else None
+            )
         row = contexts[context_key] or candidates[rowid]
         _, source, section, body, first, last = row
         if any(
@@ -1882,6 +1886,46 @@ def _rank(
             )
         spans[source].append((first, last))
     return selected
+
+
+def rank_page_passages(query, pages, *, vector_rank=None, stopped=lambda: False):
+    """Rank cleaned webpages together using the in-memory document index."""
+    from settings import Settings
+
+    if stopped():
+        raise InterruptedError("Web request interrupted.")
+    settings = Settings(rag_results=3)
+    with closing(_connect_index(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE files (path TEXT PRIMARY KEY);
+            CREATE TABLE index_state (key TEXT PRIMARY KEY, value TEXT);
+        """)
+        _create_chunks(db)
+        for source, chunks in pages.items():
+            _replace_source_chunks(
+                db, source,
+                ((section, body, "", first, last) for section, first, last, body in chunks),
+            )
+        if stopped():
+            raise InterruptedError("Web request interrupted.")
+        fts = _FTSQueries(db)
+        rows = _rank(db, query, "", settings, fts=fts, include_neighbors=False)
+        if not rows:
+            # Short, targeted reads can be valid with just one stemmed term.
+            expression = " OR ".join(_quote(term) for term in _terms(query))
+            if expression:
+                rows = [
+                    db.execute(
+                        "SELECT rowid,source,section,body,start_line,end_line "
+                        "FROM chunk_content WHERE rowid=?", (row_id,),
+                    ).fetchone()
+                    for (row_id,) in fts.search(
+                        "{section body}:(" + expression + ")", settings.rag_results
+                    )
+                ]
+        if vector_rank:
+            rows = vector_rank(db, query, rows, limit=settings.rag_results, stopped=stopped)
+    return [(source, section, first, last, body) for _, source, section, body, first, last in rows]
 
 
 def _retrieval_query(query, previous_queries):

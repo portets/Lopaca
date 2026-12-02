@@ -566,7 +566,7 @@ MODEL_RECOMMENDATIONS = {
         embedding=False,
         warning="cpu",
         launch_parameters={
-            "ctx-size": 8192,
+            "ctx-size": 16384,
             "cache-ram": 1024,
             "cache-type-k": "q8_0",
             "cache-type-v": "q8_0",
