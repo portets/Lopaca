@@ -15,17 +15,18 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, suppress
 from datetime import date
-from functools import partial
+from functools import cache, partial
 from html import unescape
 from importlib.util import find_spec
 from ipaddress import ip_address
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import Request, urlopen
+from warnings import catch_warnings, filterwarnings
 
 from images import IMAGE_SIZE_LIMIT, supported_image_mimes
 from settings import APP_DIR
@@ -49,10 +50,14 @@ _PAGE_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
 _PAGE_ACCEPT = "text/html, application/xhtml+xml, text/plain"
 _PAGE_CHECK_TIMEOUT = 1.25
 _PAGE_CHECKS = ThreadPoolExecutor(max_workers=5, thread_name_prefix="web-page-check")
+_PAGE_IMPORT_LOCK = Lock()
 _SEARCH_READ_TIMEOUT = 3
 _SEARCH_PAGE_LIMIT = 3
 _FOCUSED_CHUNK_CHARS = 360
 _SITE_FILTER = re.compile(r"(?:^|\s)site:([a-zA-Z0-9.-]+)(?=\s|$)", re.IGNORECASE)
+_LINK_ALIAS = re.compile(r"(.+?)\s*\(([a-z]+\d+[a-z\d]*)\)", re.IGNORECASE)
+_PASSAGE_LINK = re.compile(r"\[([^\]\n]+)\]\(<?(https?://[^\s<>()]+)>?\)")
+_BIBLIOGRAPHY_BACKLINK = re.compile(r"(?m)^\s*\d+\.\s+\[\s*[↑^]\s*\]\(")
 _TABLE_RULE = re.compile(r"\|(?:\s*:?-{3,}:?\s*\|)+\s*")
 _PAGE_DATE_FIELDS = {
     "article:published_time": "published_date",
@@ -415,7 +420,7 @@ def fetch_web_image(url):
 
 def _download_public(
     url, accept, formats, size_limit, *, standard_ports=False, sample=False,
-    timeout=_DOWNLOAD_TIMEOUT, stopped=lambda: False,
+    timeout=_DOWNLOAD_TIMEOUT, stopped=lambda: False, sites=(),
 ):
     deadline = monotonic() + (_PAGE_CHECK_TIMEOUT if sample else timeout)
     for _ in range(5):
@@ -424,6 +429,8 @@ def _download_public(
         parts = urlsplit(url)
         if not is_web_image_url(url) or not parts.hostname or parts.username is not None:
             raise ValueError("Use a public HTTP(S) URL.")
+        if not _matches_sites(parts.hostname, sites):
+            raise ValueError("The URL redirects outside the requested search sites.")
         tls = parts.scheme == "https"
         port = parts.port if parts.port is not None else (443 if tls else 80)
         if standard_ports and (len(url) > 4096 or port != (443 if tls else 80)):
@@ -471,11 +478,23 @@ def web_search_available():
     return all(find_spec(name) is not None for name in ("ddgs", "trafilatura"))
 
 
-def _check_page(url, stopped):
+@cache
+def _page_extractor():
+    # Lopaca downloads pages itself and only uses Trafilatura for extraction.
+    with _PAGE_IMPORT_LOCK, catch_warnings():
+        filterwarnings(
+            "ignore", message=r"SOCKS support in urllib3 requires .*PySocks",
+            module=r"urllib3\.contrib\.socks$",
+        )
+        from trafilatura import extract, load_html
+    return extract, load_html
+
+
+def _check_page(url, stopped, sites=()):
     try:
         _, _, sample = _download_public(
             url, _PAGE_ACCEPT, _PAGE_TYPES, _PAGE_SIZE_LIMIT,
-            standard_ports=True, sample=True, stopped=stopped,
+            standard_ports=True, sample=True, stopped=stopped, sites=sites,
         )
     except TimeoutError:
         return "slow"
@@ -576,9 +595,9 @@ class WebSearch:
             raise OSError("Web search is unavailable or returned no results. Try another query.")
         for result in results:
             self.titles[result["url"]] = result["title"]
-        if not snippets_only and (evidence := self._search_evidence(results, scope, focus)):
+        if not snippets_only and (evidence := self._search_evidence(results, scope, focus, sites)):
             return evidence
-        self._check_results(results)
+        self._check_results(results, sites)
         selected = []
         for result in results:
             if _result_size({"results": [*selected, result]}) <= self._result_budget():
@@ -587,27 +606,48 @@ class WebSearch:
             return {"error": "Search results could not fit in the remaining web context."}
         return {"results": selected}
 
-    def _search_evidence(self, results, query, focus):
+    def _search_evidence(self, results, query, focus, sites):
         candidates = [
             result["url"] for result in results
             if not urlsplit(result["url"]).path.lower().endswith(".pdf")
         ][:_SEARCH_PAGE_LIMIT]
-        pages = self._fetch_pages(candidates, focus)
+        pages = self._fetch_pages(candidates, focus, sites)
         # Keep the original question local. Discovery providers receive only
         # the model's explicit search query.
         lookup = focus or " ".join(part for part in (query, self.user_question) if part)
         link_query = f"{query} {focus}" if focus else lookup
-        targets = [url for url in _related_pages(pages, link_query)
-                   if url not in candidates]
-        if targets:
-            pages.update(self._fetch_pages(targets[:2], focus))
-        return self._rank_pages(pages, lookup)
+        visited = {urldefrag(url)[0] for url in (*candidates, *pages)}
+        frontier = pages
+        for limit in (2, 1):
+            targets = _unvisited_links(frontier, link_query, visited, limit)
+            if not targets:
+                break
+            linked = self._fetch_pages(targets, focus, sites)
+            pages.update(linked)
+            # Continue once through document landing pages, not through each
+            # section fetched by an anchored link.
+            frontier = {url: page for url, page in linked.items() if not urlsplit(url).fragment}
+        result = self._rank_pages(pages, lookup)
+        if result:
+            links = _unvisited_links(pages, link_query, visited, 2)
+            if links and _result_size({**result, "related_links": links}) <= self._result_budget():
+                result["related_links"] = links
+            alternatives = []
+            for source in _other_sources(result, results, lookup, sites):
+                option = [*alternatives, source]
+                if _result_size({**result, "other_sources": option}) <= self._result_budget():
+                    alternatives.append(source)
+                if len(alternatives) == 2:
+                    break
+            if alternatives:
+                result["other_sources"] = alternatives
+        return result
 
-    def _fetch_pages(self, urls, focus):
+    def _fetch_pages(self, urls, focus, sites=()):
         pending = {
             url: _PAGE_CHECKS.submit(
                 self._load_page, url, self.titles.get(url, ""),
-                focus, timeout=_SEARCH_READ_TIMEOUT,
+                focus, timeout=_SEARCH_READ_TIMEOUT, sites=sites,
             )
             for url in urls if url not in self.pages
         }
@@ -629,7 +669,14 @@ class WebSearch:
                 self.page_access[url] = "slow" if page[0].get("status") == "timed_out" else (
                     "unavailable"
                 )
-        return {self.pages[url][0]["url"]: self.pages[url] for url in urls if url in self.pages}
+        pages = {}
+        for url in urls:
+            if url in self.pages:
+                page = self.pages[url]
+                resolved_url = page[0]["url"]
+                if _matches_sites(urlsplit(resolved_url).hostname, sites):
+                    pages[resolved_url] = page
+        return pages
 
     def _cache_page(self, requested_url, page):
         url = page[0]["url"]
@@ -677,9 +724,9 @@ class WebSearch:
                 self.pages[citation] = pages[url]
         return result if evidence else None
 
-    def _check_results(self, results):
+    def _check_results(self, results, sites=()):
         pending = {
-            _PAGE_CHECKS.submit(_check_page, url, self.stopped): url
+            _PAGE_CHECKS.submit(_check_page, url, self.stopped, sites): url
             for result in results
             if (url := result["url"]) not in self.page_access
         }
@@ -743,9 +790,7 @@ class WebSearch:
                 result["related_links"] = links
         return result
 
-    def _load_page(self, url, title, focus, *, timeout):
-        from trafilatura import extract, load_html
-
+    def _load_page(self, url, title, focus, *, timeout, sites=()):
         parts = urlsplit(url)
         pypi = (
             parts.scheme == "https" and parts.hostname == "pypi.org"
@@ -755,7 +800,7 @@ class WebSearch:
             url, headers, data = _download_public(
                 url, "application/json" if pypi else _PAGE_ACCEPT,
                 {"application/json"} if pypi else _PAGE_TYPES, _PAGE_SIZE_LIMIT,
-                standard_ports=True, timeout=timeout, stopped=self.stopped,
+                standard_ports=True, timeout=timeout, stopped=self.stopped, sites=sites,
             )
         except TimeoutError:
             return {
@@ -810,6 +855,7 @@ class WebSearch:
             except LookupError:
                 text = data.decode("utf-8", errors="replace")
         else:
+            extract, load_html = _page_extractor()
             tree = load_html(data)
             text = None
             if tree is not None:
@@ -818,7 +864,7 @@ class WebSearch:
                 result.update(_page_dates(tree))
                 anchors, links = _page_links(tree, url)
                 text = extract(
-                    tree, url=url, output_format="markdown", favor_precision=True,
+                    tree, url=url, output_format="markdown",
                     include_comments=False, include_links=True, deduplicate=True,
                 )
         if not text or not text.strip():
@@ -898,6 +944,17 @@ def _related_pages(pages, query):
     from rag import _query_literals
 
     terms = _query_literals(query)
+    identifiers = {term for term in terms if any(c.isalpha() for c in term)
+                   and any(c.isdigit() for c in term)}
+    # Documentation links can spell out a technical term and give its short
+    # identifier in parentheses. Use that identifier to rank links in this batch.
+    for _, _, _, links in pages.values():
+        for _, (label, _) in links:
+            if (alias := _LINK_ALIAS.fullmatch(label)) and (
+                identifiers & _query_literals(alias[1])
+            ):
+                identifiers.add(alias[2].casefold())
+    terms.update(identifiers)
     scores = {}
     for _, _, _, links in pages.values():
         for url, (label, context) in links:
@@ -909,10 +966,25 @@ def _related_pages(pages, query):
             # A section with a matching title/anchor is more promising than
             # a generic navigation page mentioning the same product.
             section_hits = terms & (anchor_terms | _query_literals(label)) if parts.fragment else ()
+            specificity = len(identifiers.intersection(section_hits))
             score = 2 * direct + min(nearby, 3) + min(len(section_hits) * 2, 4)
             if score >= 3:
-                scores[url] = max(score, scores.get(url, 0))
+                priority = (specificity, score)
+                scores[url] = max(priority, scores.get(url, (0, 0)))
     return sorted(scores, key=scores.get, reverse=True)
+
+
+def _unvisited_links(pages, query, visited, limit):
+    targets = []
+    for url in _related_pages(pages, query):
+        base = urldefrag(url)[0]
+        if base in visited:
+            continue
+        visited.add(base)
+        targets.append(url)
+        if len(targets) == limit:
+            break
+    return targets
 
 
 def _section_url(url, section, anchors):
@@ -939,9 +1011,15 @@ def _linked_section(chunks, url, anchors):
 
 
 def _web_chunks(text, query, budget=2000):
-    from rag import _chunks
+    from rag import _chunks, _terms
 
-    return list(_chunks(text, "page.md", min(_FOCUSED_CHUNK_CHARS if query else 600, budget), 80))
+    chunks = list(_chunks(text, "page.md", min(_FOCUSED_CHUNK_CHARS if query else 600, budget), 80))
+    if not query or set(_terms(query)) & {"bibliography", "citations", "footnotes", "references"}:
+        return chunks
+    # Numbered back-links are bibliography rows, not the article they cite.
+    # Keep them available for reference lookups and as a fallback on list-only pages.
+    body = [chunk for chunk in chunks if not _BIBLIOGRAPHY_BACKLINK.match(chunk[3])]
+    return body or chunks
 
 
 def _format_web_passage(lines, section, first, last, body):
@@ -974,14 +1052,24 @@ def _page_excerpt(url, text, anchors, query, *, budget, vector_rank, stopped):
     from rag import _query_literals, rank_page_passages
 
     terms = _query_literals(query)
-    chunks = _linked_section(_web_chunks(text, query, budget), url, anchors)
+    chunks = _web_chunks(text, query, budget)
+    section_chunks = _linked_section(chunks, url, anchors)
+    lines = text.splitlines()
+    if section_chunks is not chunks:
+        section, first, _, _ = section_chunks[0]
+        last = section_chunks[-1][2]
+        excerpt = "\n".join(lines[first - 1:last]).strip()
+        citation = _section_url(url, section, anchors)
+        size = _result_size(excerpt) - 2 + _result_size(citation) - _result_size(url)
+        if size <= budget:
+            return excerpt, True, citation
+    chunks = section_chunks
     ranked = (
         rank_page_passages(query, {url: chunks}, vector_rank=vector_rank, stopped=stopped)
         if terms else []
     )
     if stopped():
         raise InterruptedError("Web request interrupted.")
-    lines = text.splitlines()
     excerpts, seen, citation = [], set(), url
     fallback = ((url, section, first, last, body) for section, first, last, body in chunks[:2])
     for _, section, first, last, body in ranked or fallback:
@@ -1046,10 +1134,7 @@ def _search_candidates(found, sites):
             if (
                 parts.scheme not in {"http", "https"}
                 or not parts.hostname or parts.username is not None
-                or (sites and not any(
-                    parts.hostname == site or parts.hostname.endswith("." + site)
-                    for site in sites
-                ))
+                or not _matches_sites(parts.hostname, sites)
             ):
                 continue
             # Keep functional URL parameters while dropping common tracking identifiers.
@@ -1066,6 +1151,50 @@ def _search_candidates(found, sites):
             seen.add(url)
             results.append({"title": title, "url": url, "snippet": snippet})
     return _diverse_results(results)[:4]
+
+
+def _matches_sites(host, sites):
+    return not sites or bool(
+        host and any(host == site or host.endswith("." + site) for site in sites)
+    )
+
+
+def _other_sources(result, candidates, query, sites):
+    """Offer alternate leads without claiming they support the answer."""
+    from rag import _query_literals
+
+    terms = _query_literals(query)
+    used = {
+        urldefrag(url)[0]
+        for url in (*result.get("related_links", ()), *(r["url"] for r in result["evidence"]))
+    }
+    ranked = {}
+    for evidence in result["evidence"]:
+        host = urlsplit(evidence["url"]).hostname
+        for title, url in _PASSAGE_LINK.findall(evidence["excerpt"]):
+            with suppress(ValueError):
+                # Same-site navigation already has its own related-links list.
+                if urlsplit(url).hostname == host:
+                    continue
+                score = len(terms & _query_literals(title + " " + unquote(url.rsplit("/", 1)[-1])))
+                if score:
+                    ranked.setdefault(url, ((1, score), title, "linked_from_excerpt"))
+    for candidate in candidates:
+        url, title = candidate["url"], candidate["title"]
+        score = len(terms & _query_literals(title + " " + candidate["snippet"]))
+        ranked.setdefault(url, ((0, score), title, "search_result"))
+    ordered = sorted(ranked.items(), key=lambda item: item[1][0], reverse=True)
+    for url, (_, title, origin) in ordered:
+        base = urldefrag(url)[0]
+        with suppress(ValueError):
+            parts = urlsplit(url)
+            if (
+                base not in used and len(url) <= 600 and parts.scheme in {"http", "https"}
+                and parts.hostname and parts.username is None
+                and _matches_sites(parts.hostname, sites)
+            ):
+                used.add(base)
+                yield {"title": _snippet(title, 100), "url": url, "origin": origin}
 
 
 def _diverse_results(results):

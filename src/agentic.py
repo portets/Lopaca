@@ -86,6 +86,8 @@ SEARCH_WEB_TOOL = _tool(
     "useful, the fact to find as focus. For an official source, use site:domain if you know it. "
     "Evidence entries are copied from source pages Lopaca has already opened. Quote them "
     "directly if they contain the requested wording and link. Open a page only for missing text. "
+    "Follow a relevant URL from related_links or other_sources to fill that gap. "
+    "Treat those links as leads until you read them. "
     "If the passages miss the mark, use snippets_only to choose a source "
     "yourself. Read its URL with a focus for a ranked excerpt or without one for a preview. "
     "If a read gives the same passages, use them or follow a relevant link. "
