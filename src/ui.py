@@ -3110,6 +3110,12 @@ class ChatWindow(Adw.ApplicationWindow):
             "Turn off to review file writes with command buttons.",
         )
         add_switch(
+            "web_search",
+            "Web Search",
+            "Let the model search and read public web pages. Search queries are sent online. "
+            "Requires Optional Features.",
+        )
+        add_switch(
             "rag_query_expansion",
             "Expand Retrieval Searches",
             "Ask the current model for related search terms.",

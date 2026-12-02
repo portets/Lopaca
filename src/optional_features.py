@@ -39,9 +39,11 @@ _OPTIONAL_REQUIREMENTS = (
         "pypdfium2": "pypdfium2",
         "numpy": "numpy",
         "conan": "conan>=2",
+        "ddgs": "ddgs>=9.16.1",
+        "trafilatura": "trafilatura>=2.4",
     }
 )
-_READY_VERSION = "4"
+_READY_VERSION = "5"
 _PROBE = r"""
 import json
 import re

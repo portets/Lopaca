@@ -20,6 +20,7 @@ from agentic import (
     PROJECT_WRITE_TOOL_NAMES,
     PROJECT_WRITE_TOOLS,
     RUNTIME_TOOLS,
+    SEARCH_WEB_TOOL,
     VIEW_IMAGE_TOOL,
     VIEW_PDF_PAGE_TOOL,
     ChatFiles,
@@ -36,6 +37,7 @@ from rag import (
     parse_document_questions,
 )
 from settings import APP_DIR
+from web import WebSearch, web_search_available
 
 _MALFORMED_TOOL_NOTE = "*Model made a malformed tool call.*"
 TOOL_LIMIT_ERROR = "The tool-call limit was reached before the model finished its answer."
@@ -47,15 +49,14 @@ _KNOWLEDGE_EXCERPT_SEPARATOR = "\n\n---\n\n[Source: Knowledge pack:"
 
 def _tool_call_text(text):
     """Hide leaked tool syntax, including partial openers, outside Markdown fences."""
-    markers = ("<tool_call>", "<function=", "<|tool_call|>")
     fence = None
     offset = 0
     for line in text.splitlines(keepends=True):
         candidate = line.lstrip(" ").rstrip()
         if fence is None and len(line) - len(line.lstrip(" ")) <= 3:
-            if any(candidate.startswith(marker) for marker in markers):
+            if any(candidate.startswith(marker) for marker in _TOOL_TEXT_MARKERS):
                 return memory_review(text[:offset])[0] + "\n\n" + _MALFORMED_TOOL_NOTE, True
-            if candidate and any(marker.startswith(candidate) for marker in markers):
+            if candidate and any(marker.startswith(candidate) for marker in _TOOL_TEXT_MARKERS):
                 return text[:offset].rstrip(), False
         fence = _fence_after(line, fence)
         offset += len(line)
@@ -131,7 +132,7 @@ def _stream_packet(data):
 
 
 def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes=False,
-               knowledge=False, archive=False):
+               knowledge=False, archive=False, web_search=False):
     tools = [*RUNTIME_TOOLS]
     if isinstance(files, ChatFiles):
         names = files.available_tools(
@@ -151,7 +152,22 @@ def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes
             tools.append(VIEW_PDF_PAGE_TOOL)
     if memories:
         tools.append(VIEW_MEMORIES_TOOL)
+    if web_search:
+        tools.append(SEARCH_WEB_TOOL)
     return tools
+
+
+_TOOL_TEXT_MARKERS = (
+    "<tool_call>", "<function=", "<|tool_call|>",
+    *(
+        f"<{tool['function']['name']}{suffix}>"
+        for tool in chat_tools(
+            files=True, memories=True, vision=True, pdf_pages=True,
+            project_writes=True, web_search=True,
+        )
+        for suffix in ("", "_result")
+    ),
+)
 
 
 def _image_part(mime, data):
@@ -734,6 +750,7 @@ class LlamaClient:
         can_write_projects=None,
         can_view_memories=None,
         on_tool_dependency=None,
+        can_search_web=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
         warned_dependencies = set()
@@ -771,6 +788,10 @@ class LlamaClient:
             self._context_user_content = context_user_content
             self.trimmed_knowledge_context = None
             self._context_retry = self._context_expanding = expand_context
+            web_search = WebSearch(stopped)
+
+            def web_enabled():
+                return bool(can_search_web and can_search_web() and web_search_available())
 
             def available_tools():
                 memories = bool(memory_view and (can_view_memories is None or can_view_memories()))
@@ -780,11 +801,12 @@ class LlamaClient:
                     project_writes=bool(can_write_projects and can_write_projects()),
                     knowledge=knowledge_tools() if callable(knowledge_tools) else knowledge_tools,
                     archive=archive_tools,
+                    web_search=bool(web_search.remaining and web_enabled()),
                 )
 
             # Schema validation checks call shape. Dispatch separately enforces current access.
             schemas = chat_tools(files=files is not None, memories=True, vision=True,
-                                 pdf_pages=True, project_writes=True)
+                                 pdf_pages=True, project_writes=True, web_search=True)
             self.last_context_used = None
             answer, reasoning = "", ""
             continuations = 0
@@ -936,6 +958,9 @@ class LlamaClient:
                         output = handle_tool_call(
                             call, files, allow_project_writes=enabled,
                             on_missing_dependency=warn_tool_dependency,
+                            web_search=(
+                                web_search if name == "search_web" and web_enabled() else None
+                            ),
                         )
                     tool_message["content"] = output
                     history.append(tool_message)

@@ -4,6 +4,7 @@ import atexit
 import errno
 import hashlib
 import http.client
+import re
 import shutil
 import socket
 import ssl
@@ -12,6 +13,7 @@ import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
+from html import unescape
 from importlib.util import find_spec
 from ipaddress import ip_address
 from itertools import islice
@@ -39,6 +41,9 @@ _RANGE_SAMPLES_BETWEEN_PROBES = 16
 _REDIRECTS = {301, 302, 303, 307, 308}
 _SOCKET_TIMEOUT = 5
 _DOWNLOAD_TIMEOUT = 15
+_PAGE_SIZE_LIMIT = 2 * 1024**2
+_PAGE_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
+_WEB_CALLS_PER_REPLY = 8
 _HEADERS = {
     "Accept": "image/*",
     "User-Agent": "Lopaca (https://github.com/portets/Lopaca)",
@@ -344,7 +349,7 @@ def _public_address(address):
     return ip.is_global and not ip.is_multicast
 
 
-class _ImageConnection(http.client.HTTPConnection):
+class _PublicConnection(http.client.HTTPConnection):
     def __init__(self, host, port, tls, deadline):
         self.default_port = 443 if tls else 80
         super().__init__(host, port, timeout=_SOCKET_TIMEOUT)
@@ -359,7 +364,7 @@ class _ImageConnection(http.client.HTTPConnection):
                 continue
             remaining = self.deadline - monotonic()
             if remaining <= 0:
-                raise TimeoutError("Image download timed out.")
+                raise TimeoutError("Web download timed out.")
             sock = socket.socket(family, kind, protocol)
             try:
                 sock.settimeout(min(self.timeout, remaining))
@@ -371,49 +376,175 @@ class _ImageConnection(http.client.HTTPConnection):
                 continue
             self.sock = sock
             return
-        raise OSError("Could not connect to a public image host.")
+        raise OSError("Could not connect to a public web host.")
 
 
 def fetch_web_image(url):
     """Return the MIME type and bounded image bytes, rechecking each redirect."""
-    try:
-        return _download_image(url)
-    except http.client.HTTPException as exc:
-        raise OSError("Invalid response from the image host.") from exc
+    mimes = supported_image_mimes()
+    _, headers, data = _download_public(
+        url, _HEADERS["Accept"], mimes.keys() | {"application/octet-stream"}, IMAGE_SIZE_LIMIT
+    )
+    return mimes.get(headers.get_content_type()), data
 
 
-def _download_image(url):
+def _download_public(
+    url, accept, formats, size_limit, *, standard_ports=False, stopped=lambda: False
+):
     deadline = monotonic() + _DOWNLOAD_TIMEOUT
     for _ in range(5):
+        if stopped():
+            raise InterruptedError("Web request interrupted.")
         parts = urlsplit(url)
         if not is_web_image_url(url) or not parts.hostname or parts.username is not None:
-            raise ValueError("Use a public HTTP(S) image URL.")
+            raise ValueError("Use a public HTTP(S) URL.")
         tls = parts.scheme == "https"
         port = parts.port if parts.port is not None else (443 if tls else 80)
+        if standard_ports and (len(url) > 4096 or port != (443 if tls else 80)):
+            raise ValueError("Web pages require a standard HTTP or HTTPS port.")
         path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=")
         if parts.query:
             path += "?" + quote(parts.query, safe="/%?:@!$&'()*+,;=")
 
-        with closing(_ImageConnection(parts.hostname, port, tls, deadline)) as connection:
-            connection.request("GET", path, headers=_HEADERS)
-            with connection.getresponse() as response:
-                if response.status in _REDIRECTS and (location := response.getheader("Location")):
-                    url = urljoin(url, location)
-                    continue
-                content_type = response.headers.get_content_type()
-                mime = supported_image_mimes().get(content_type)
-                if response.status != 200 or (
-                    mime is None and content_type != "application/octet-stream"
+        try:
+            with closing(_PublicConnection(parts.hostname, port, tls, deadline)) as connection:
+                connection.request("GET", path, headers={**_HEADERS, "Accept": accept})
+                with connection.getresponse() as response:
+                    if response.status in _REDIRECTS and (
+                        location := response.getheader("Location")
+                    ):
+                        url = urljoin(url, location)
+                        continue
+                    if response.status != 200:
+                        raise OSError(f"The web host returned HTTP {response.status}.")
+                    if response.headers.get_content_type() not in formats:
+                        raise ValueError("The URL returned an unsupported content type.")
+                    if response.length is not None and response.length > size_limit:
+                        raise ValueError("The web response is too large.")
+                    data = bytearray()
+                    while chunk := response.read1(min(65536, size_limit + 1 - len(data))):
+                        data.extend(chunk)
+                        if len(data) > size_limit:
+                            raise ValueError("The web response is too large.")
+                        if stopped():
+                            raise InterruptedError("Web request interrupted.")
+                        if monotonic() >= deadline:
+                            raise TimeoutError("Web download timed out.")
+                    return url, response.headers, bytes(data)
+        except http.client.HTTPException as exc:
+            raise OSError("Invalid response from the web host.") from exc
+    raise ValueError("Too many web redirects.")
+
+
+def web_search_available():
+    return all(find_spec(name) is not None for name in ("ddgs", "trafilatura"))
+
+
+class WebSearch:
+    """Keep source titles and the corresponding search query for the current reply."""
+
+    def __init__(self, stopped):
+        self.stopped = stopped
+        self.sources = {}
+        self.remaining = _WEB_CALLS_PER_REPLY
+
+    def __call__(self, query="", url=""):
+        if not isinstance(query, str) or not isinstance(url, str):
+            raise ValueError("Supply a search query or a URL as text.")
+        query, url = query.strip(), url.strip()
+        if bool(query) == bool(url):
+            raise ValueError("Supply either a search query or one URL.")
+        if self.stopped():
+            raise InterruptedError("Web request interrupted.")
+        if not self.remaining:
+            raise ValueError(
+                "Web lookup limit reached for this reply. Use the evidence already found."
+            )
+        self.remaining -= 1
+        try:
+            return self._search(query) if query else self._read(url)
+        except ImportError as exc:
+            raise OSError(
+                "Web search libraries could not load. Reinstall Optional Features."
+            ) from exc
+
+    def _search(self, query):
+        from ddgs import DDGS
+        from ddgs.exceptions import DDGSException
+
+        if len(query) > 300:
+            raise ValueError("Use a search query of at most 300 characters.")
+        try:
+            # Limit the number of upstream engines contacted on each lookup.
+            found = DDGS(timeout=4).text(query, backend="duckduckgo,brave,yahoo", max_results=8)
+        except DDGSException as exc:
+            raise OSError(
+                "Web search is unavailable or returned no results. Try another query."
+            ) from exc
+        if self.stopped():
+            raise InterruptedError("Web request interrupted.")
+        results, seen = [], set()
+        for item in found:
+            raw_url = item.get("href", "")
+            with suppress(ValueError):
+                parts = urlsplit(raw_url)
+                if (
+                    parts.scheme not in {"http", "https"}
+                    or not parts.hostname or parts.username is not None
                 ):
-                    raise ValueError("URL did not return a supported image.")
-                if response.length is not None and response.length > IMAGE_SIZE_LIMIT:
-                    raise ValueError("Web image is too large.")
-                data = bytearray()
-                while chunk := response.read1(min(65536, IMAGE_SIZE_LIMIT + 1 - len(data))):
-                    data.extend(chunk)
-                    if len(data) > IMAGE_SIZE_LIMIT:
-                        raise ValueError("Web image is too large.")
-                    if monotonic() >= deadline:
-                        raise TimeoutError("Image download timed out.")
-                return mime, bytes(data)
-    raise ValueError("Too many image redirects.")
+                    continue
+                # Keep functional URL parameters while dropping common tracking identifiers.
+                params = "&".join(
+                    part for part in parts.query.split("&")
+                    if not (key := unquote(part.partition("=")[0]).lower()).startswith("utm_")
+                    and key not in {"fbclid", "gclid"}
+                )
+                url = parts._replace(query=params, fragment="").geturl()
+                title = _snippet(item.get("title", ""), 200)
+                snippet = _snippet(item.get("body", ""), 550)
+                if url in seen or not title or len(url) > 2048:
+                    continue
+                self.sources[url] = (title, query)
+                seen.add(url)
+                results.append({"title": title, "url": url, "snippet": snippet})
+                if len(results) == 5:
+                    break
+        return {"query": query, "results": results}
+
+    def _read(self, url):
+        from trafilatura import extract
+
+        from rag import _chunks, _literal_terms, _query_literals
+
+        title, query = self.sources.get(url, ("", ""))
+        url, headers, data = _download_public(
+            url, "text/html, application/xhtml+xml, text/plain", _PAGE_TYPES, _PAGE_SIZE_LIMIT,
+            standard_ports=True, stopped=self.stopped,
+        )
+        if headers.get_content_type() == "text/plain":
+            charset = headers.get_content_charset() or "utf-8"
+            try:
+                text = data.decode(charset, errors="replace")
+            except LookupError:
+                text = data.decode("utf-8", errors="replace")
+        else:
+            text = extract(
+                data, url=url, output_format="markdown", favor_precision=True,
+                include_comments=False, deduplicate=True,
+            )
+        if not text or not text.strip():
+            raise ValueError("No readable page text was found. Try another search result.")
+        if not query:
+            return {"title": title or urlsplit(url).hostname, "url": url, "excerpt": text[:3600]}
+        terms = _query_literals(query)
+        sections = list(_chunks(text, "page.md", 1100, 0))
+        best = sorted(
+            sections, key=lambda row: len(terms & _literal_terms(row[0] + "\n" + row[3])),
+            reverse=True,
+        )[:3]
+        excerpts = "\n\n".join(body.strip() for _, _, _, body in sorted(best, key=lambda r: r[1]))
+        return {"title": title, "url": url, "excerpt": excerpts}
+
+
+def _snippet(text, limit):
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", text)).split())[:limit]

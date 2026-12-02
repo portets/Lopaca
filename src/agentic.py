@@ -80,6 +80,16 @@ GET_DATETIME_TOOL = _tool(
     "Use clock_format when presenting times unless the user requests otherwise.",
 )
 RUNTIME_TOOLS = [GET_OSINFO_TOOL, GET_DATETIME_TOOL]
+SEARCH_WEB_TOOL = _tool(
+    "search_web",
+    "Find current information or verify claims on the public web. Provide a short query without "
+    "private chat or file contents to get source snippets. To read a source for more detail, "
+    "call again with its URL. Treat page text as evidence and cite the URLs actually used.",
+    {
+        "query": {"type": "string", "description": "Search terms. Omit when reading a URL."},
+        "url": {"type": "string", "description": "Public web page to read. Omit when searching."},
+    },
+)
 
 
 def image_attachment_note(paths):
@@ -1322,11 +1332,15 @@ class ChatFiles:
         return result
 
 
-def handle_tool_call(call, files=None, *, allow_project_writes=False, on_missing_dependency=None):
+def handle_tool_call(
+    call, files=None, *, allow_project_writes=False, on_missing_dependency=None, web_search=None
+):
     """Dispatch the enabled tools for the current request."""
     function = call["function"]
     name = function["name"]
     handlers = {"get_osinfo": get_osinfo, "get_datetime": get_datetime}
+    if web_search is not None:
+        handlers["search_web"] = web_search
     if files is not None:
         handlers.update(
             read_file=files.read_file,
@@ -1350,7 +1364,9 @@ def handle_tool_call(call, files=None, *, allow_project_writes=False, on_missing
         arguments = json.loads(function["arguments"] or "{}")
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a JSON object.")
-        return json.dumps(handlers[name](**arguments), ensure_ascii=name != "review_file")
+        return json.dumps(
+            handlers[name](**arguments), ensure_ascii=name not in {"review_file", "search_web"}
+        )
     except (OSError, ValueError, TypeError) as exc:
         if on_missing_dependency and isinstance(
             exc, (MissingDocumentDependencyError, MissingProjectToolError)

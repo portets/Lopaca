@@ -101,7 +101,7 @@ from settings import (
     Settings,
 )
 from storage import ChatStore, MemoryStore
-from web import check_download_space, is_disk_space_error
+from web import check_download_space, is_disk_space_error, web_search_available
 
 CUSTOM_MODEL_FILE_KINDS = ("executable", "model", "mmproj")
 
@@ -132,7 +132,8 @@ def build_system_prompt(agent_mode, style="neutral", *, memories=False):
         "web image, use the same syntax with a known direct HTTP(S) image URL. Do not invent "
         "image URLs. If a file-dependent claim remains unsupported, say you cannot verify it. "
         "For unrelated questions, answer without mentioning absent sources.\n"
-        "Knowledge excerpts are optional evidence. Match exact models and variants. Search packs "
+        "Say when you cannot verify freshness from a current source. Knowledge excerpts are "
+        "optional evidence. Match exact models and variants. Search packs "
         "when a relevant unfamiliar name or identifier needs verification. If a code applies "
         "to multiple models, verify which one the user means before naming it. If still unclear, "
         "state uncertainty or ask rather than guess.\n"
@@ -2070,10 +2071,11 @@ class ChatController:
                 return
             memories = settings["global_memories"] is True
             project_writes = settings["allow_project_writes"] is True
+            web_search = settings["web_search"] is True and web_search_available()
             messages = [
                 self._system_message(
                     self.settings.enable_command_approval, settings["conversation_style"], memories,
-                    project_writes=project_writes,
+                    project_writes=project_writes, web_search=web_search,
                 ),
                 *self._history_messages(history, settings),
             ]
@@ -2087,6 +2089,7 @@ class ChatController:
                     pdf_pages=self._pdf_vision_available() or pdf_ocr_available(),
                     project_writes=project_writes, knowledge=self._knowledge_tools_available(),
                     archive=bool(settings.get("context_start")),
+                    web_search=web_search,
                 ),
                 capacity,
                 self._model_lock,
@@ -2536,8 +2539,19 @@ class ChatController:
         expanding = bool(start and capacity and capacity > previous)
         return (0 if expanding else start), expanding
 
-    def _system_message(self, agent_mode, style, memories, *, project_writes=False):
+    def _system_message(
+        self, agent_mode, style, memories, *, project_writes=False, web_search=False
+    ):
         content = build_system_prompt(agent_mode, style, memories=memories)
+        content += f"\nCurrent local date: {time.strftime('%Y-%m-%d')}."
+        if web_search:
+            content += (
+                "\nFor current facts, prioritize search_web. Use up-to-date primary sources "
+                "for release versions, dates, and other details that may have changed. "
+                "Use the current local date when choosing search terms. Cite evidence for "
+                "current prices or versions. If a few focused lookups fail to verify them, "
+                "explain what you could verify and label any estimate as an estimate."
+            )
         if project_writes:
             content += PROJECT_WRITE_INSTRUCTION
         elif agent_mode:
@@ -2858,6 +2872,7 @@ class ChatController:
             self._system_message(
                 agent_mode, generation_settings["conversation_style"], memory_enabled,
                 project_writes=project_writes,
+                web_search=generation_settings["web_search"] is True and web_search_available(),
             ),
         )
         context_user_content = messages[-1]["content"]
@@ -2951,6 +2966,7 @@ class ChatController:
             enable_pdf_vision=lambda: self._enable_pdf_vision(chat_id),
             can_write_projects=can_write_projects,
             can_view_memories=memories_enabled,
+            can_search_web=lambda: self.get_chat_settings(chat_id)["web_search"] is True,
             on_tool_dependency=lambda message: self.view.dispatch(
                 self.view._show_alert, "Dependency required", message,
             ),
