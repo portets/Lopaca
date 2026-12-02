@@ -84,7 +84,8 @@ SEARCH_WEB_TOOL = _tool(
     "search_web",
     "Find current information or verify claims on the public web. Provide a short query without "
     "private chat or file contents to get source snippets. To read a source for more detail, "
-    "call again with its URL. Treat page text as evidence and cite the URLs actually used.",
+    "call again with its URL. Prefer reachable results and avoid slow or unavailable pages "
+    "when alternatives exist. Treat page text as evidence and cite the URLs actually used.",
     {
         "query": {"type": "string", "description": "Search terms. Omit when reading a URL."},
         "url": {"type": "string", "description": "Public web page to read. Omit when searching."},

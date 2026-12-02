@@ -1,4 +1,4 @@
-"""Internet downloads for reply images and knowledge packs."""
+"""Web search, page reading, and Internet downloads."""
 
 import atexit
 import errno
@@ -11,8 +11,9 @@ import ssl
 import subprocess
 import sys
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, suppress
+from datetime import date
 from html import unescape
 from importlib.util import find_spec
 from ipaddress import ip_address
@@ -43,6 +44,18 @@ _SOCKET_TIMEOUT = 5
 _DOWNLOAD_TIMEOUT = 15
 _PAGE_SIZE_LIMIT = 2 * 1024**2
 _PAGE_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
+_PAGE_ACCEPT = "text/html, application/xhtml+xml, text/plain"
+_PAGE_CHECK_TIMEOUT = 1.25
+_PAGE_CHECKS = ThreadPoolExecutor(max_workers=5, thread_name_prefix="web-page-check")
+_TABLE_RULE = re.compile(r"\|(?:\s*:?-{3,}:?\s*\|)+\s*")
+_PAGE_DATE_FIELDS = {
+    "article:published_time": "published_date",
+    "datepublished": "published_date",
+    "dc.date.issued": "published_date",
+    "article:modified_time": "updated_date",
+    "datemodified": "updated_date",
+    "dc.date.modified": "updated_date",
+}
 _WEB_CALLS_PER_REPLY = 8
 _HEADERS = {
     "Accept": "image/*",
@@ -389,9 +402,9 @@ def fetch_web_image(url):
 
 
 def _download_public(
-    url, accept, formats, size_limit, *, standard_ports=False, stopped=lambda: False
+    url, accept, formats, size_limit, *, standard_ports=False, sample=False, stopped=lambda: False
 ):
-    deadline = monotonic() + _DOWNLOAD_TIMEOUT
+    deadline = monotonic() + (_PAGE_CHECK_TIMEOUT if sample else _DOWNLOAD_TIMEOUT)
     for _ in range(5):
         if stopped():
             raise InterruptedError("Web request interrupted.")
@@ -417,10 +430,15 @@ def _download_public(
                         continue
                     if response.status != 200:
                         raise OSError(f"The web host returned HTTP {response.status}.")
-                    if response.headers.get_content_type() not in formats:
-                        raise ValueError("The URL returned an unsupported content type.")
+                    content_type = response.headers.get_content_type()
+                    if content_type not in formats:
+                        raise ValueError(
+                            f"The URL returned an unsupported content type: {content_type}."
+                        )
                     if response.length is not None and response.length > size_limit:
                         raise ValueError("The web response is too large.")
+                    if sample:
+                        return url, response.headers, response.read1(1024)
                     data = bytearray()
                     while chunk := response.read1(min(65536, size_limit + 1 - len(data))):
                         data.extend(chunk)
@@ -440,12 +458,27 @@ def web_search_available():
     return all(find_spec(name) is not None for name in ("ddgs", "trafilatura"))
 
 
+def _check_page(url, stopped):
+    try:
+        _, _, sample = _download_public(
+            url, _PAGE_ACCEPT, _PAGE_TYPES, _PAGE_SIZE_LIMIT,
+            standard_ports=True, sample=True, stopped=stopped,
+        )
+    except TimeoutError:
+        return "slow"
+    except (OSError, ValueError):
+        return "unavailable"
+    return "reachable" if sample else "unavailable"
+
+
 class WebSearch:
     """Keep source titles and the corresponding search query for the current reply."""
 
     def __init__(self, stopped):
         self.stopped = stopped
         self.sources = {}
+        self.page_access = {}
+        self.avoid_pages = set()
         self.remaining = _WEB_CALLS_PER_REPLY
 
     def __call__(self, query="", url=""):
@@ -504,23 +537,61 @@ class WebSearch:
                 snippet = _snippet(item.get("body", ""), 550)
                 if url in seen or not title or len(url) > 2048:
                     continue
-                self.sources[url] = (title, query)
                 seen.add(url)
                 results.append({"title": title, "url": url, "snippet": snippet})
-                if len(results) == 5:
-                    break
+        results = _diverse_results(results)
+        self._check_results(results)
+        for result in results:
+            self.sources[result["url"]] = (result["title"], query)
         return {"query": query, "results": results}
 
-    def _read(self, url):
-        from trafilatura import extract
-
-        from rag import _chunks, _literal_terms, _query_literals
-
-        title, query = self.sources.get(url, ("", ""))
-        url, headers, data = _download_public(
-            url, "text/html, application/xhtml+xml, text/plain", _PAGE_TYPES, _PAGE_SIZE_LIMIT,
-            standard_ports=True, stopped=self.stopped,
+    def _check_results(self, results):
+        pending = {
+            _PAGE_CHECKS.submit(_check_page, url, self.stopped): url
+            for result in results
+            if (url := result["url"]) not in self.page_access
+        }
+        done, unfinished = wait(pending, timeout=_PAGE_CHECK_TIMEOUT)
+        for future in done:
+            self.page_access[pending[future]] = future.result()
+        for future in unfinished:
+            # A queued check may have run out of time before reaching the network.
+            if not future.cancel():
+                self.page_access[pending[future]] = "slow"
+        if self.stopped():
+            raise InterruptedError("Web request interrupted.")
+        has_alternative = any(
+            self.page_access.get(result["url"]) == "reachable" for result in results
         )
+        for result in results:
+            url = result["url"]
+            access = self.page_access.get(url, "unchecked")
+            result["page_access"] = access
+            if has_alternative and access in {"slow", "unavailable"}:
+                self.avoid_pages.add(url)
+            else:
+                self.avoid_pages.discard(url)
+
+    def _read(self, url):
+        from trafilatura import extract, load_html
+
+        if url in self.avoid_pages:
+            return {
+                "url": url, "status": self.page_access[url],
+                "error": "The page failed the quick check. Read a reachable result instead.",
+            }
+        title, query = self.sources.get(url, ("", ""))
+        try:
+            url, headers, data = _download_public(
+                url, _PAGE_ACCEPT, _PAGE_TYPES, _PAGE_SIZE_LIMIT,
+                standard_ports=True, stopped=self.stopped,
+            )
+        except TimeoutError:
+            return {
+                "url": url, "status": "timed_out",
+                "error": "The page timed out. Try another source.",
+            }
+        result = {"title": title or urlsplit(url).hostname, "url": url}
         if headers.get_content_type() == "text/plain":
             charset = headers.get_content_charset() or "utf-8"
             try:
@@ -528,23 +599,111 @@ class WebSearch:
             except LookupError:
                 text = data.decode("utf-8", errors="replace")
         else:
-            text = extract(
-                data, url=url, output_format="markdown", favor_precision=True,
-                include_comments=False, deduplicate=True,
-            )
+            tree = load_html(data)
+            text = None
+            if tree is not None:
+                if page_title := _snippet(tree.findtext(".//title", ""), 200):
+                    result["title"] = page_title
+                result.update(_page_dates(tree))
+                text = extract(
+                    tree, url=url, output_format="markdown", favor_precision=True,
+                    include_comments=False, deduplicate=True,
+                )
         if not text or not text.strip():
-            raise ValueError("No readable page text was found. Try another search result.")
-        if not query:
-            return {"title": title or urlsplit(url).hostname, "url": url, "excerpt": text[:3600]}
-        terms = _query_literals(query)
-        sections = list(_chunks(text, "page.md", 1100, 0))
-        best = sorted(
-            sections, key=lambda row: len(terms & _literal_terms(row[0] + "\n" + row[3])),
-            reverse=True,
-        )[:3]
-        excerpts = "\n\n".join(body.strip() for _, _, _, body in sorted(best, key=lambda r: r[1]))
-        return {"title": title, "url": url, "excerpt": excerpts}
+            return {
+                **result, "status": "unreadable",
+                "error": "No main page text was extracted. Try another source.",
+            }
+        excerpt, matched = _page_excerpt(text, query)
+        result["excerpt"] = excerpt
+        if not matched:
+            result["status"] = "no_query_match"
+            result["note"] = "The cleaned text did not match the search terms. This is a preview."
+        return result
+
+
+def _page_dates(tree):
+    dates = {}
+    # Publish only explicit metadata. General date detection can mistake examples,
+    # copyright notices, or unrelated article links for the page's own date.
+    for element in tree.xpath("//head/meta[@content] | //time[@itemprop][@datetime]"):
+        key = element.get("property") or element.get("name") or element.get("itemprop") or ""
+        value = element.get("content") or element.get("datetime") or ""
+        if (field := _PAGE_DATE_FIELDS.get(key.lower())) and field not in dates:
+            with suppress(ValueError):
+                dates[field] = date.fromisoformat(value.strip()[:10]).isoformat()
+    return dates
+
+
+def _page_excerpt(text, query):
+    from rag import _chunks, _literal_terms, _query_literals
+
+    terms = _query_literals(query)
+    if not terms:
+        return text[:3600], True
+    chunks = list(_chunks(text, "page.md", 1000, 0))
+    scores = [
+        len(terms & _literal_terms(section + "\n" + body)) for section, _, _, body in chunks
+    ]
+    best = sorted(range(len(chunks)), key=scores.__getitem__, reverse=True)[:3]
+    if not any(scores):
+        return text[:3600], False
+
+    # Trafilatura emits Markdown tables. Restore their column headings when the
+    # highest-scoring chunk starts further down a table.
+    lines = text.splitlines()
+    excerpts, remaining = [], 3600
+    for i in best:
+        if scores[i] == 0:
+            continue
+        section, first, _, body = chunks[i]
+        if lines[first - 1].lstrip().startswith("|"):
+            for j in range(first - 1, 0, -1):
+                line = lines[j].strip()
+                if not line.startswith("|"):
+                    break
+                if _TABLE_RULE.fullmatch(line) and lines[j - 1].lstrip().startswith("|"):
+                    header = lines[j - 1] + "\n"
+                    if j != first - 1:
+                        header += line + "\n"
+                    if len(header) <= 400:
+                        body = header + body
+                    break
+        if section and not body.lstrip().startswith("#"):
+            body = f"Section: {section[:200]}\n\n" + body
+        body = body.strip()
+        if len(body) <= remaining:
+            excerpts.append((i, body))
+            remaining -= len(body) + 2
+    return "\n\n".join(body for _, body in sorted(excerpts)), True
 
 
 def _snippet(text, limit):
     return " ".join(unescape(re.sub(r"<[^>]+>", " ", text)).split())[:limit]
+
+
+def _diverse_results(results):
+    """Preserve provider order and give alternative sources room on the shortlist."""
+    selected, deferred, fingerprints = [], [], []
+    for result in results:
+        host = urlsplit(result["url"]).hostname.removeprefix("www.")
+        words = set(re.findall(r"\w+(?:[.-]\w+)*", result["title"].casefold()))
+        identifiers = {word for word in words if any(char.isdigit() for char in word)}
+        snippet = result["snippet"].casefold()
+        for old_host, old_words, old_ids, old_snippet in fingerprints:
+            if identifiers != old_ids:
+                continue
+            identical_text = len(snippet) >= 80 and snippet == old_snippet and words == old_words
+            shared = len(words & old_words)
+            similar_title = words == old_words or (
+                shared >= 4 and shared >= 0.75 * len(words | old_words)
+            )
+            if identical_text or (host == old_host and similar_title):
+                deferred.append(result)
+                break
+        else:
+            selected.append(result)
+            fingerprints.append((host, words, identifiers, snippet))
+            if len(selected) == 5:
+                break
+    return (selected + deferred)[:5]
