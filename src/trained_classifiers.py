@@ -13,14 +13,14 @@ _DIMENSIONS = 256
 _LABELS = ("none", "low", "medium", "high", "dubious")
 # Keep the score floor for no reasoning and a high margin for the highest effort.
 _THRESHOLDS = {
-    "none": (0.30, 0.06),
-    "low": (0.23, 0.07),
-    "medium": (0.29, 0.075),
+    "none": (0.33, 0.06),
+    "low": (0.21, 0.05),
+    "medium": (0.25, 0.075),
     "high": (0.40, 0.22),
 }
 _EFFORT_REQUEST = re.compile(
     r"\b(?:reasoning|thinking|effort|xhigh|budget|chain of thought|"
-    r"think (?:(?:really|very|extremely) )?(?:hard|deeply)|"
+    r"think (?:(?:really|very|extremely|(?:much )?more) )?(?:hard|deeply)|"
     r"use (?:none|low|medium|high)(?=\s+(?:for|on|as|when|to)\b|[.!?,:]|$)|next level up)\b",
     re.IGNORECASE,
 )
@@ -125,16 +125,23 @@ def classify_thinking(vector):
     """Return a confident fast label, or None to let the chat model decide."""
     if len(vector) != _DIMENSIONS:
         return None
-    (score, label), (runner_up, _) = sorted(
+    (score, label), (runner_up, alternative), (third, _) = sorted(
         (
             (math.sumprod(vector, weights), name)
             for name, weights in zip(_LABELS, _weight_rows(), strict=True)
         ),
         reverse=True,
-    )[:2]
+    )[:3]
     if thresholds := _THRESHOLDS.get(label):
         minimum, margin = thresholds
         if score >= minimum and score - runner_up >= margin:
+            return label
+        # High can win a closer decision against Medium when the other levels
+        # are well behind. Keep the original margin against all other alternatives.
+        if (
+            label == "high" and alternative == "medium" and score >= minimum
+            and score - runner_up >= 0.08 and score - third >= 0.18
+        ):
             return label
     return None
 
@@ -142,19 +149,30 @@ def classify_thinking(vector):
 # A positive score predicts a self-contained turn. Explicit or ambiguous information
 # requests still search, including fact checks tucked inside a rewrite.
 _KNOWLEDGE_NEEDED = re.compile(
-    r"^\s*(?:what|why|how|who|when|where|which|whose|and\b|the other\b)\b"
+    r"^\s*(?:(?:what|why|how|who|when|where|which|whose|and|the other)\b"
+    r"|(?:was|is|are|do|did|does|could|would|has|have|had)\s+"
+    r"(?:this|that|the other|mine|ours|they|it|those)\b)"
     r"|\b(?:cit(?:e|ation|ations)|sources?|look\s+up|fact[ -]?check|cross[ -]?check|"
     r"verify|verified|confirm|substantiate|whether|factually|factual|accurat(?:e|ely|cy)|"
-    r"truth|true|evidence|checks?\s+out)\b"
+    r"truth|true|evidence|checks?\s+out|actual|documented|"
+    r"tell me (?:about|if)|check again|looking up|after finding|"
+    r"(?:for|of|about|explain)\s+why)\b"
     r"|\b(?:and|then|but|also|plus)\s+(?:what|which|who|when|why|where|how|was|is|did|does|"
-    r"explain|check|compare|identify|find|look|tell|give)\b"
+    r"explain|check|compare|identify|find|look|tell|give|"
+    r"(?:add|include|provide)\s+(?:more\s+)?(?:facts|details|information))\b"
     r"|[.!?;]\s*(?:and|also|before i go|what|how|which|who|where|when|why)\b"
     r"|\b(?=[a-z0-9]+\b)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*[0-9])[a-z0-9]+\b",
     re.IGNORECASE,
 )
+_QUESTION_MARK = re.compile(r"[?\uff1f\u061f]")
+# An isolated request phrased as a question still needs a much higher skip score.
+_REQUEST_QUESTION = re.compile(
+    r"(?:can|could|would|will) (?:you|we|i)\b[^.!?;\n]+\?", re.IGNORECASE
+)
 # The linear weights use the same normalized 256-dimensional query vectors as Auto.
 _KNOWLEDGE_BIAS = 0.447312065648
-_KNOWLEDGE_THRESHOLD = 0.52
+_KNOWLEDGE_THRESHOLD = 0.55
+_KNOWLEDGE_QUESTION_THRESHOLD = 0.80
 _KNOWLEDGE_WEIGHTS = (
     "7RNPvRa4kr6Sbqq7TfnRvqGnlL0Od1y+NE3zPLJayjz8gog9l6skPtke4DwyAOo9Or95PWczALueH1q8ntybvlrL"
     "U71rAza9Pd8KP1H/Kr6reYs999O+vW7yEb435ja9FJGMvrcA6j1xfmG8bukpPmUFTz6ssjO+Co4Yvl76tb4YvAI9"
@@ -180,7 +198,7 @@ def eligible_knowledge_prompt(prompt):
     return (
         bool(prompt.strip())
         and len(prompt) <= 320
-        and not re.search(r"[?\uff1f\u061f]", prompt)
+        and (not _QUESTION_MARK.search(prompt) or _REQUEST_QUESTION.fullmatch(prompt.strip()))
         and not (len(prompt.split()) <= 6 and any(char.isdigit() for char in prompt))
         and not _KNOWLEDGE_NEEDED.search(prompt)
     )
@@ -191,8 +209,11 @@ def _knowledge_weights():
     return struct.unpack(f"<{_DIMENSIONS}f", base64.b64decode(_KNOWLEDGE_WEIGHTS))
 
 
-def skip_knowledge(vector):
+def skip_knowledge(vector, prompt):
+    threshold = (
+        _KNOWLEDGE_QUESTION_THRESHOLD if _QUESTION_MARK.search(prompt) else _KNOWLEDGE_THRESHOLD
+    )
     return (
         len(vector) == _DIMENSIONS
-        and math.sumprod(vector, _knowledge_weights()) + _KNOWLEDGE_BIAS >= _KNOWLEDGE_THRESHOLD
+        and math.sumprod(vector, _knowledge_weights()) + _KNOWLEDGE_BIAS >= threshold
     )

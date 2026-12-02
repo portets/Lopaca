@@ -21,6 +21,7 @@ from itertools import batched
 from pathlib import Path
 
 import trained_classifiers
+from knowledge import passage_evidence
 from model_server import ModelServer
 from packs import VECTOR_DIMENSIONS, optional_numpy
 from rag import _literal_score, _literal_terms, _query_literals
@@ -172,7 +173,7 @@ class _EmbeddingSession:
         ):
             with suppress(Exception):
                 vector = self.query_vector(query)
-                return vector is not None and trained_classifiers.skip_knowledge(vector)
+                return vector is not None and trained_classifiers.skip_knowledge(vector, query)
         return False
 
     def start(self):
@@ -220,7 +221,8 @@ class _EmbeddingSession:
         choices = []
         with self._lock:
             for key, names, reference, body in rows:
-                text = names[0] + "\n" + body[:1200]
+                evidence = passage_evidence(body)
+                text = names[0] + "\n" + evidence[:1200]
                 vector = self._knowledge_vectors.pop(text, None)
                 if vector is None:
                     deferred.append(text)
@@ -235,7 +237,7 @@ class _EmbeddingSession:
                 )
                 if anchor:
                     protected_sources.add(key[0])
-                preserve = anchor or any(pattern.search(body) for pattern in exact)
+                preserve = anchor or any(pattern.search(evidence) for pattern in exact)
                 choices.append((vector, preserve, (key, names, reference, body)))
         if not any(vector is not None and not preserve for vector, preserve, _ in choices):
             return rows
@@ -692,6 +694,15 @@ def _rank_vectors(db, query, vector, rows, scope, limit, excluded, stopped):
         for row in rows
         if any(pattern.search(row[1] if memory else "\n".join(row[1:4])) for pattern in exact)
     }
+    terms = _query_literals(query)
+    numbers = {term for term in terms if term.isdecimal()}
+    if not memory and len(rows) == 1 and 2 <= len(terms) <= 4:
+        # Short excerpts and numeric specifications can fall below the similarity
+        # cutoff despite strong literal evidence in documents or past chats.
+        row_id, _, section, body, _, _ = rows[0]
+        matched = terms & _literal_terms(section + "\n" + body)
+        if matched == terms or (len(matched) >= 3 and numbers and numbers <= matched):
+            protected.add(row_id)
     scores = {}
     shortlist = []
     matched_sources = {row[1] for row in rows} if scope == "history" else set()
@@ -752,8 +763,6 @@ def _rank_vectors(db, query, vector, rows, scope, limit, excluded, stopped):
     ]
     if not distinct:
         return kept
-    terms = _query_literals(query)
-    numbers = {term for term in terms if term.isdecimal()}
     best_score = max(eligible[row[0]] for row in distinct)
 
     def supported_score(row):

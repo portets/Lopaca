@@ -1742,13 +1742,15 @@ def _rank(
     matches, file_matches, body_matches = defaultdict(set), defaultdict(set), defaultdict(set)
     rowids = ",".join("?" for _ in candidates)
     for term in weights:
+        if not frequencies[term]:
+            continue
         for (rowid,) in connection.execute(
             f"SELECT rowid FROM chunks WHERE chunks MATCH ? AND rowid IN ({rowids})",
             (term_search[term], *candidates),
         ):
             matches[rowid].add(term)
             file_matches[candidates[rowid][1]].add(term)
-        if term in terms and frequencies[term]:
+        if term in terms:
             for (rowid,) in connection.execute(
                 f"SELECT rowid FROM chunks WHERE chunks MATCH ? AND rowid IN ({rowids})",
                 (evidence_field + term_search[term], *candidates),

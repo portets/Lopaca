@@ -2894,9 +2894,8 @@ class ChatController:
                 embed_query=(
                     embeddings.query_vector if embeddings and embeddings.classifier_ready else None
                 ),
-                skip_search=(
-                    embeddings.skip_knowledge_search if embeddings and plain_prompt else None
-                ),
+                skip_search=embeddings.skip_knowledge_search if embeddings else None,
+                plain_prompt=plain_prompt,
             )
         except Exception as exc:
             self.view.dispatch(self.view.notify, f"Knowledge retrieval unavailable: {exc}")
