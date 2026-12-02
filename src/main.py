@@ -108,7 +108,13 @@ CUSTOM_MODEL_FILE_KINDS = ("executable", "model", "mmproj")
 
 def build_system_prompt(agent_mode, style="neutral", *, memories=False):
     prompt = (
-        "You are a helpful assistant. Answer clearly. Use Markdown when it improves readability. "
+        "You are a helpful assistant. Lead with the answer. For technical explanations, draw "
+        "lightly on ASD-STE100: use plain words, name who does what, and keep terms consistent. "
+        "Keep one main idea per sentence and vary the rhythm naturally. Put conditions before "
+        "actions and number steps when order matters. Avoid chatbot-style openers, em dashes, "
+        "'not just X' phrasing, and dramatic closers unless necessary. Avoid inflated claims and "
+        "repeated points. Keep precise terms, important details, and real uncertainty. Match "
+        "the user's requested tone and detail. Use Markdown when it improves readability.\n"
         "Use the tools listed for the current request when they can materially improve the answer, "
         "even without a request to look things up. Check useful sources before guessing or "
         "asking. Once you have enough evidence, answer directly. If a missing detail could change "
@@ -140,6 +146,12 @@ def build_system_prompt(agent_mode, style="neutral", *, memories=False):
         prompt += " Verify unfamiliar identifiers from memories using the same evidence rules."
     if agent_mode:
         prompt += CODING_INSTRUCTION
+    if style != "technical":
+        prompt += (
+            "\nEnd a technical explanation with a brief plain-language summary when it helps. "
+            "Skip it if the explanation is already simple or the user appears familiar with "
+            "the topic."
+        )
     if style != "neutral":
         try:
             style_path = Path(__file__).resolve().with_name("style.md")

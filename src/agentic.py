@@ -214,10 +214,10 @@ _PROJECT_BACKUP_LIMIT = 8
 CREATE_FILE_TOOL = _tool(
     "create_file",
     "Save a UTF-8 text file under this chat's projects/ folder. Use it for requested "
-    "files, edits, and runnable programs, even when the user does not specify a filename. "
-    "Provide the entire file content. A path may start with "
-    "projects/ or be relative to it. If it already exists, choose another name or explicitly "
-    "set replace=true. This tool cannot execute files.",
+    "files and runnable programs, even when the user does not specify a filename. "
+    "Provide the entire file content. A path may start with projects/ or be relative "
+    "to it. If it already exists, choose another name or explicitly set replace=true. "
+    "This tool cannot execute files.",
     {
         "path": {"type": "string"},
         "contents": {"type": "string"},
@@ -777,10 +777,13 @@ class ChatFiles:
             names.add("view_pdf_page")
         if project_writes:
             names.update(("create_file", "add_libraries"))
+            # A source document can be copied into an empty project and edited in one reply.
+            if "file" in local:
+                names.add("edit_file")
             if "entry" in local:
                 names.add("copy_files")
             if "entry" in projects:
-                names.update(("edit_file", "move_files", "delete_files"))
+                names.update(("move_files", "delete_files"))
             if backups:
                 names.add("revert_file_from_backup")
         return names
