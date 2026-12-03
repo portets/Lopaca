@@ -539,6 +539,9 @@ def _result_size(result):
     return len(json.dumps(result, ensure_ascii=False).encode())
 
 
+_WEB_DATE_BYTES = _result_size({"current_local_date": "0000-00-00"})
+
+
 class WebSearch:
     """Keep source metadata and cleaned pages for the current reply."""
 
@@ -563,7 +566,7 @@ class WebSearch:
         return self.calls_left > 0 and self.bytes_left >= 650
 
     def _result_budget(self):
-        return min(3200, self.byte_budget * 3 // 4, self.bytes_left) - 96
+        return min(3200, self.byte_budget * 3 // 4, self.bytes_left) - 96 - _WEB_DATE_BYTES
 
     def __call__(self, query="", url="", focus="", links_only=False, kind="web"):
         if not all(isinstance(value, str) for value in (query, url, focus)):
@@ -622,8 +625,8 @@ class WebSearch:
         size = _result_size(result)
         if size > self._result_budget():
             result = {"error": "This source could not fit in the remaining web context."}
-            size = _result_size(result)
-        self.bytes_left -= size
+        result["current_local_date"] = date.today().isoformat()
+        self.bytes_left -= _result_size(result)
         if not self.remaining:
             result["research_status"] = _WEB_FINISH
         return result

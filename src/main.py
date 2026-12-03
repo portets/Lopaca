@@ -3002,14 +3002,15 @@ class ChatController:
         self, agent_mode, style, memories, *, project_writes=False, web_search=False
     ):
         content = build_system_prompt(agent_mode, style, memories=memories)
-        content += f"\nCurrent local date: {time.strftime('%Y-%m-%d')}."
+        content += f"\nCurrent local month: {time.strftime('%B %Y')}."
         if web_search:
             content += (
                 "\nPrefer a relevant Wikipedia knowledge pack to searching Wikipedia online. "
                 "Search Wikipedia online only if no relevant pack is available or you have "
                 "good reason to expect the newer article to answer something the pack cannot. "
-                "Use search_web and the current local date to verify current facts with primary "
-                "sources. Stop looking once you can answer every requested part. Cite the most "
+                "Use search_web to verify current facts with primary sources. Its results include "
+                "the exact local date. Use get_datetime if you need the exact date before "
+                "searching. Stop looking once you can answer every requested part. Cite the most "
                 "direct source beside the fact it supports. One link is enough if it covers "
                 "the answer. Add sources only for distinct evidence or when the user requests "
                 "more. For a specific fact or quotation, give the evidence once with its "
