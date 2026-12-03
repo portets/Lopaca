@@ -241,8 +241,10 @@ def install_optional_features(folder, stopped, progress):
         (environment / ".lopaca-ready").write_text("partial" if missing else _READY_VERSION)
     if missing:
         unavailable = ", ".join(_OPTIONAL_REQUIREMENTS[name] for name in missing)
+        retry = "Retry in Settings later."
+        if not which("gcc"):
+            retry = "Install GCC and retry in Settings to allow building packages from source."
         raise RuntimeError(
-            f"Not yet available for Python {sys.version_info.major}.{sys.version_info.minor}: "
-            f"{unavailable}. Other optional features installed. Install GCC and retry, or retry "
-            "in Settings later."
+            f"Could not install these packages for Python {sys.version_info.major}."
+            f"{sys.version_info.minor}: {unavailable}. {retry}"
         )

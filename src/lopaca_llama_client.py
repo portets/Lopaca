@@ -28,11 +28,11 @@ from lopaca_agentic import (
 )
 from lopaca_images import MissingPdfRendererError, pdf_page_reference
 from lopaca_memory import VIEW_MEMORIES_TOOL, _fence_after, excessive_hidden_reply, memory_review
+from lopaca_platforms import MissingDependencyError
 from lopaca_rag import (
     DOCUMENT_QUESTIONS_INSTRUCTION,
     QUERY_EXPANSION_GRAMMAR,
     QUERY_EXPANSION_INSTRUCTION,
-    MissingDocumentDependencyError,
     document_grammar,
     parse_document_questions,
 )
@@ -789,10 +789,11 @@ class LlamaClient:
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
         warned_dependencies = set()
 
-        def warn_tool_dependency(message):
+        def warn_tool_dependency(error):
+            message = str(error)
             if on_tool_dependency is not None and message not in warned_dependencies:
                 warned_dependencies.add(message)
-                on_tool_dependency(message)
+                on_tool_dependency(error)
 
         with closing(_DebugCapture()) as self._capture:
             self._capture.write("start", server_url=self.settings.server_url)
@@ -982,9 +983,9 @@ class LlamaClient:
                                 tool_message["image_parts"] = [_image_part(*image)]
                         except (KeyError, OSError, ValueError, TypeError) as exc:
                             if isinstance(
-                                exc, (MissingPdfRendererError, MissingDocumentDependencyError)
+                                exc, (MissingPdfRendererError, MissingDependencyError)
                             ):
-                                warn_tool_dependency(str(exc))
+                                warn_tool_dependency(exc)
                             output = json.dumps({"error": f"Could not inspect file: {exc}"})
                     elif name == "view_memories" and memory_view is not None and (
                         can_view_memories is None or can_view_memories()

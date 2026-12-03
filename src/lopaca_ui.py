@@ -30,6 +30,7 @@ from lopaca_model_server import (
     SERVER_FIELDS,
     server_parameters,
 )
+from lopaca_platforms import system_dependencies_supported
 from lopaca_server_builds import (
     BACKEND_LABELS,
     cached_server_config,
@@ -64,6 +65,9 @@ ATTACH_DOCUMENTS_ICON = "mail-attachment-symbolic"
 OPTIONAL_FEATURES_TOOLTIP = (
     "Downloads additional dependencies for document indexing, faster downloads, "
     "and retrieval speedups."
+)
+SYSTEM_DEPENDENCIES_TOOLTIP = (
+    "Installs recommended dependencies using your system's package manager"
 )
 ATTACHMENT_THUMBNAIL_SIZE = 64
 
@@ -2953,6 +2957,32 @@ class ChatWindow(Adw.ApplicationWindow):
     def _show_alert(self, heading, body):
         self._closeable_alert(heading, body).present(self)
 
+    def show_dependency_warning(self, heading, error, *, on_installed=None):
+        dependency = getattr(error, "system_dependency", None)
+        if dependency is None or not system_dependencies_supported():
+            self._show_alert(heading, str(error))
+            return
+
+        alert = Adw.AlertDialog(heading=heading, body=str(error))
+        alert.add_response("cancel", "Cancel")
+        alert.add_response("yes", "Yes")
+        alert.set_default_response("cancel")
+        alert.set_close_response("cancel")
+        install = self._system_dependencies_check(f"Install {dependency.value}?", True)
+        alert.set_extra_child(install)
+
+        def chosen(alert, result):
+            if alert.choose_finish(result) != "yes" or not install.get_active():
+                return
+            if self.controller.optional_features_stage:
+                self.notify("A dependency installation is already in progress.")
+                return
+            self.controller.download_optional_features(
+                python_features=False, dependency=dependency, on_installed=on_installed,
+            )
+
+        alert.choose(self, None, chosen)
+
     def update_first_launch(self):
         self._update_setup_highlights()
         self.emit("optional-features-changed")
@@ -3404,7 +3434,7 @@ class ChatWindow(Adw.ApplicationWindow):
         arrow = Gtk.Image(icon_name="go-next-symbolic", valign=Gtk.Align.CENTER)
         row.add_suffix(arrow)
         indicator = add_operation_indicator(row, visible=False)
-        row.connect("activated", lambda *_: self.controller.download_optional_features())
+        row.connect("activated", lambda *_: self._confirm_optional_features())
         group.add(row)
 
         def refresh(*_):
@@ -3420,9 +3450,45 @@ class ChatWindow(Adw.ApplicationWindow):
         return group
 
     def _offer_optional_features(self):
+        if self.controller.system_dependencies_pending and system_dependencies_supported():
+            return True
         return (
             not self.controller.first_launch and not self.controller.optional_features_installed()
         )
+
+    @staticmethod
+    def _system_dependencies_check(label, available):
+        check = Gtk.CheckButton(label=label, active=available, sensitive=available)
+        check.set_tooltip_text(SYSTEM_DEPENDENCIES_TOOLTIP)
+        return check
+
+    def _confirm_optional_features(self):
+        if self._model_setup_dialog is not None or self.controller.optional_features_stage:
+            return
+        alert = Adw.AlertDialog(
+            heading="Download optional features?",
+            body=OPTIONAL_FEATURES_TOOLTIP,
+        )
+        alert.add_response("cancel", "Cancel")
+        alert.add_response("yes", "Yes")
+        alert.set_default_response("cancel")
+        alert.set_close_response("cancel")
+        dependencies = self._system_dependencies_check(
+            "Include system dependencies? (Recommended)", system_dependencies_supported(),
+        )
+        alert.set_extra_child(dependencies)
+
+        def chosen(alert, result):
+            self._model_setup_dialog = None
+            if alert.choose_finish(result) == "yes":
+                self.controller.download_optional_features(
+                    system_dependencies=(
+                        dependencies.get_active() if dependencies.get_sensitive() else None
+                    ),
+                )
+
+        self._model_setup_dialog = alert
+        alert.choose(self, None, chosen)
 
     def confirm_hardware_upgrade(self, chosen):
         if self._model_setup_dialog is not None:
@@ -3498,19 +3564,34 @@ class ChatWindow(Adw.ApplicationWindow):
         alert.add_response("yes", "Yes")
         alert.set_default_response("cancel")
         alert.set_close_response("cancel")
-        extras = Gtk.CheckButton(label="Download optional features? (Recommended)", active=True)
-        extras.set_tooltip_text(OPTIONAL_FEATURES_TOOLTIP)
-        extras.set_sensitive(
+        can_install_extras = (
             not self.controller.optional_features_installed()
             and self.controller.optional_features_stage is None
         )
-        alert.set_extra_child(extras)
+        extras = Gtk.CheckButton(
+            label="Download optional features? (Recommended)",
+            active=True,
+            sensitive=can_install_extras,
+        )
+        extras.set_tooltip_text(OPTIONAL_FEATURES_TOOLTIP)
+        dependencies = self._system_dependencies_check(
+            "Install additional system dependencies? (Recommended)",
+            self.controller.optional_features_stage is None and system_dependencies_supported(),
+        )
+        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        choices.append(extras)
+        choices.append(dependencies)
+        alert.set_extra_child(choices)
 
         def chosen(alert, result):
             self._model_setup_dialog = None
             if alert.choose_finish(result) == "yes":
                 self.controller.download_default_model(
-                    reconfigure=reconfigure, optional_features=extras.get_active()
+                    reconfigure=reconfigure,
+                    optional_features=extras.get_sensitive() and extras.get_active(),
+                    system_dependencies=(
+                        dependencies.get_active() if dependencies.get_sensitive() else None
+                    ),
                 )
             self.refresh_model_configuration()
 

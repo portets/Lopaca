@@ -34,6 +34,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from lopaca_images import pdf_renderer_available
+from lopaca_platforms import MissingDependencyError, SystemDependency
 
 QUERY_EXPANSION_INSTRUCTION = (
     "Return up to six comma-separated search terms or short phrases for the current question: "
@@ -168,7 +169,7 @@ class DocumentIndexer:
                 return
             self._missing_libraries.add(key)
         if self._on_missing:
-            self._on_missing(str(error))
+            self._on_missing(folder, error)
 
     def _run(self):
         while True:
@@ -418,7 +419,7 @@ PDF_SIZE_LIMIT = 64 * 1024 * 1024
 _PDF_PAGE_HEADING = re.compile(r"# (PDF page [1-9]\d*)\s*$")
 
 
-class MissingDocumentDependencyError(ValueError):
+class MissingDocumentDependencyError(MissingDependencyError):
     pass
 
 
@@ -608,7 +609,10 @@ def read_pdf_page_text(source, number):
     if text:
         return text
     if not pdf_ocr_available():
-        raise MissingDocumentDependencyError("Install OCRmyPDF and Tesseract to read PDF scans.")
+        raise MissingDocumentDependencyError(
+            "Reading scanned PDF text requires OCRmyPDF and Tesseract.",
+            system_dependency=SystemDependency.TESSERACT if not shutil.which("tesseract") else None,
+        )
     pages = {}
     try:
         _ocr_pdf_pages(source, module, [index], pages,
@@ -634,14 +638,13 @@ def _pdf_text(source, module, heading, *, validate_only, on_warning):
         if scans:
             tesseract = shutil.which("tesseract")
             if not tesseract:
-                # tesseract-ocr is the Debian/Ubuntu package name. Other distributions
-                # and platforms may use a different name or installation procedure.
                 vision_available = pdf_renderer_available()
                 error = MissingDocumentDependencyError(
                     "Lopaca and a vision-equipped model can view this image-based PDF, "
-                    "but for better support install tesseract-ocr."
+                    "but for better support install Tesseract."
                     if vision_available else
-                    "Install Tesseract (tesseract-ocr) to make scanned PDF text searchable."
+                    "Install Tesseract to make scanned PDF text searchable.",
+                    system_dependency=SystemDependency.TESSERACT,
                 )
                 if on_warning:
                     on_warning(error)

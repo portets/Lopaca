@@ -35,6 +35,7 @@ from lopaca_images import (
     pdf_page_reference,
     read_image,
 )
+from lopaca_platforms import MissingDependencyError
 from lopaca_project_libraries import (
     PROJECT_LIBRARY_LANGUAGES,
     MissingProjectToolError,
@@ -43,7 +44,6 @@ from lopaca_project_libraries import (
 from lopaca_rag import (
     ARCHIVE_SUFFIXES,
     PDF_SIZE_LIMIT,
-    MissingDocumentDependencyError,
     archive_size_limit,
     document_suffix,
     numbered_excerpt,
@@ -1390,10 +1390,8 @@ def handle_tool_call(
             handlers[name](**arguments), ensure_ascii=name not in {"review_file", "search_web"}
         )
     except (OSError, ValueError, TypeError) as exc:
-        if on_missing_dependency and isinstance(
-            exc, (MissingDocumentDependencyError, MissingProjectToolError)
-        ):
-            on_missing_dependency(str(exc))
+        if on_missing_dependency and isinstance(exc, MissingDependencyError):
+            on_missing_dependency(exc)
         return json.dumps({"error": str(exc)})
 
 

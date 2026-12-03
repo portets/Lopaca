@@ -16,6 +16,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from xml.etree import ElementTree as ET
 
+from lopaca_platforms import MissingDependencyError, SystemDependency
 from lopaca_settings import APP_DIR
 
 _PYTHON = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:==[A-Za-z0-9][A-Za-z0-9_.!+-]*)?")
@@ -34,7 +35,7 @@ _VCPKG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _CONAN = re.compile(r"[a-z0-9][a-z0-9_.+-]*(?:/[0-9][a-zA-Z0-9_.+-]*)?")
 
 
-class MissingProjectToolError(ValueError):
+class MissingProjectToolError(MissingDependencyError):
     pass
 
 
@@ -759,8 +760,8 @@ def _install_conan(project, stage, packages):
     if not any(shutil.which(name) for name in candidates):
         raise MissingProjectToolError(
             "Conan needs a C/C++ compiler to configure this project and build missing binaries. "
-            "Install GCC or Clang with your distribution's package manager. On Ubuntu or "
-            "Debian, the build-essential package provides GCC and G++."
+            "Install GCC or Clang with your distribution's package manager.",
+            system_dependency=SystemDependency.C_COMPILER,
         )
     requirements = {}
     for package in packages:

@@ -69,6 +69,7 @@ from lopaca_optional_features import (
     optional_python,
 )
 from lopaca_packs import load_catalog, optional_numpy, pack_update_available
+from lopaca_platforms import MissingDependencyError, install_system_dependencies
 from lopaca_rag import (
     DocumentIndexer,
     MissingDocumentLibraryError,
@@ -235,9 +236,7 @@ class ChatController:
             lambda active: self.view.dispatch(
                 self.view.set_model_activity, "Assistant processing documents", active
             ),
-            lambda message: self.view.dispatch(
-                self.view._show_alert, "Document support", message
-            ),
+            self._warn_document_dependency,
             on_indexed=self.recall_embeddings.schedule,
             on_indexing=lambda active: self.view.dispatch(
                 self.view.set_document_indexing, active,
@@ -289,6 +288,7 @@ class ChatController:
         self.knowledge_catalog_error = None
         self.knowledge_updates = set()
         self.optional_features_stage = None
+        self.system_dependencies_pending = False
         self._pending_default_setup = None
         self._hardware_upgrade_offer = None
         self._hardware_upgrade_pending = None
@@ -323,6 +323,7 @@ class ChatController:
         except OSError as exc:
             self.view._show_alert("Could not save model settings", str(exc))
         self.first_launch = app_settings.get("first_launch") is True
+        self.system_dependencies_pending = app_settings.get("system_dependencies_pending") is True
         self.chat_sort = app_settings["chat_sort"]
         config = app_settings.get("model_server", {})
         try:
@@ -741,7 +742,9 @@ class ChatController:
             or self._pending_default_setup is not None
         )
 
-    def download_default_model(self, *, reconfigure=False, optional_features=False):
+    def download_default_model(
+        self, *, reconfigure=False, optional_features=False, system_dependencies=None,
+    ):
         if self.external_model_server:
             return
         owned = self.model_server.running_config is not None
@@ -753,9 +756,11 @@ class ChatController:
             return
         if reconfigure and self._model_selection_busy():
             return
-        if optional_features and not self.optional_features_installed():
+        if optional_features or system_dependencies is not None or self.optional_features_stage:
             self._pending_default_setup = reconfigure
-            if self.download_optional_features():
+            if self.download_optional_features(
+                python_features=optional_features, system_dependencies=system_dependencies,
+            ):
                 return
             self._pending_default_setup = None
         settings = self._settings_for_model_change()
@@ -765,36 +770,71 @@ class ChatController:
     def optional_features_installed(self):
         return optional_features_ready(self.store.root.parent)
 
-    def download_optional_features(self):
+    def _set_system_dependencies_pending(self, pending):
+        if self.system_dependencies_pending == pending:
+            return
+        self.system_dependencies_pending = pending
+        settings = self.store.load_app_settings()
+        if pending:
+            settings["system_dependencies_pending"] = True
+        else:
+            settings.pop("system_dependencies_pending", None)
+        try:
+            self.store.save_app_settings(settings)
+        except OSError as exc:
+            self.view.notify(f"Could not save system dependency setup status: {exc}")
+
+    def download_optional_features(
+        self, *, python_features=True, system_dependencies=None, dependency=None, on_installed=None,
+    ):
         stopped = self._model_file_stop.is_set
         if self.optional_features_stage:
             return True
-        if stopped() or self.optional_features_installed():
+        if stopped():
+            return False
+        python_features = python_features and not self.optional_features_installed()
+        if system_dependencies is not None:
+            self._set_system_dependencies_pending(system_dependencies)
+        if not (python_features or system_dependencies or dependency):
+            self.view.refresh_optional_features()
             return False
 
         def set_stage(stage):
             self.optional_features_stage = stage
             self.view.refresh_optional_features()
 
-        def finish(error):
+        def finish(system_error, python_error):
             pending = self._pending_default_setup
             folder = self.store.root.parent
             active = False
-            try:
-                active = activate_optional_packages(folder)
-            except Exception:
-                logging.exception("Could not activate optional packages")
+            if python_features:
+                try:
+                    active = activate_optional_packages(folder)
+                except Exception:
+                    logging.exception("Could not activate optional packages")
             if active:
                 optional_numpy.cache_clear()
+            if system_dependencies and not system_error:
+                self._set_system_dependencies_pending(False)
+            set_stage(None)
             if pending is not None:
                 self._pending_default_setup = None
                 self.download_default_model(reconfigure=pending)
-            set_stage(None)
-            if error:
+            if system_error:
+                self.view.show_dependency_warning(
+                    "Could not install system dependencies",
+                    MissingDependencyError(system_error, system_dependency=dependency),
+                    on_installed=on_installed,
+                )
+            elif dependency:
+                self.view.notify(f"{dependency.value} installed.")
+                if on_installed:
+                    on_installed()
+            if python_error:
                 if not active and optional_python(folder):
-                    error += "\n\nRestart Lopaca to load the installed packages."
-                self.view._show_alert("Could not install some optional features", error)
-            elif self.optional_features_installed():
+                    python_error += "\n\nRestart Lopaca to load the installed packages."
+                self.view._show_alert("Could not install some optional features", python_error)
+            elif python_features and self.optional_features_installed():
                 self.view.notify(
                     "Optional features installed."
                     if active
@@ -802,17 +842,27 @@ class ChatController:
                 )
 
         def run():
-            error = None
-            try:
-                install_optional_features(
-                    self.store.root.parent, stopped,
-                    lambda stage: self.view.dispatch(set_stage, stage),
-                )
-            except Exception as exc:
-                logging.exception("Optional feature setup failed")
-                error = str(exc)
+            system_error = python_error = None
+            if system_dependencies or dependency:
+                try:
+                    if dependency:
+                        install_system_dependencies(stopped, (dependency,))
+                    else:
+                        install_system_dependencies(stopped)
+                except (OSError, RuntimeError) as exc:
+                    logging.warning("System dependency setup failed: %s", exc)
+                    system_error = str(exc)
+            if python_features and not stopped():
+                try:
+                    install_optional_features(
+                        self.store.root.parent, stopped,
+                        lambda stage: self.view.dispatch(set_stage, stage),
+                    )
+                except Exception as exc:
+                    logging.exception("Optional feature setup failed")
+                    python_error = str(exc)
             if not stopped():
-                self.view.dispatch(finish, error)
+                self.view.dispatch(finish, system_error, python_error)
 
         set_stage("Installing")
         threading.Thread(target=run, daemon=True).start()
@@ -2764,6 +2814,14 @@ class ChatController:
         self.view.dispatch(self.view.notify, "Documents added to this chat's folder")
         self.document_indexer.schedule(folder)
 
+    def _warn_document_dependency(self, folder, error):
+        self.view.dispatch(
+            partial(
+                self.view.show_dependency_warning, "Document support", error,
+                on_installed=partial(self.document_indexer.schedule, folder, priority=True),
+            )
+        )
+
     def open_folder(self, chat_id, *, documents=False):
         folder = self.store.documents(chat_id) if documents else self.store.folder(chat_id)
         try:
@@ -3452,8 +3510,8 @@ class ChatController:
             can_view_memories=memories_enabled,
             can_search_web=lambda: self.get_chat_settings(chat_id)["web_search"] is True,
             web_vector_rank=embeddings.rank_web if embeddings else None,
-            on_tool_dependency=lambda message: self.view.dispatch(
-                self.view._show_alert, "Dependency required", message,
+            on_tool_dependency=lambda error: self.view.dispatch(
+                self.view.show_dependency_warning, "Dependency required", error,
             ),
         )
         finished_at = time.time()
