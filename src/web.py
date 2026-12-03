@@ -59,6 +59,7 @@ _SEARCH_FALLBACK = "yahoo"
 _FOCUSED_CHUNK_CHARS = 360
 _SITE_FILTER = re.compile(r"(?:^|\s)site:([a-zA-Z0-9.-]+)(?=\s|$)", re.IGNORECASE)
 _LINK_ALIAS = re.compile(r"(.+?)\s*\(([a-z]+\d+[a-z\d]*)\)", re.IGNORECASE)
+_LINK_IDENTIFIER = re.compile(r"\b[a-z]+\d+[a-z\d]*\b", re.IGNORECASE)
 _PASSAGE_LINK = re.compile(r"\[([^\]\n]+)\]\(<?(https?://[^\s<>()]+)>?\)")
 _BIBLIOGRAPHY_BACKLINK = re.compile(r"(?m)^\s*\d+\.\s+\[\s*[↑^]\s*\]\(")
 _TABLE_RULE = re.compile(r"\|(?:\s*:?-{3,}:?\s*\|)+\s*")
@@ -532,6 +533,7 @@ class WebSearch:
         self.page_access = {}
         self.avoid_pages = set()
         self.missed_scope = None
+        self.passage_aliases = {}
         self.calls_left = _WEB_CALLS_PER_REPLY
         self.byte_budget = min(8000, max(1800, (context_capacity or 16384) // 2))
         self.bytes_left = self.byte_budget
@@ -606,6 +608,25 @@ class WebSearch:
             result["research_status"] = _WEB_FINISH
         return result
 
+    def _remember_passage_aliases(self, passages, query):
+        from rag import _query_literals
+
+        requested = _query_literals(query)
+        identifiers = set(_LINK_IDENTIFIER.findall(query.casefold())) & requested
+        if not identifiers:
+            return
+        question = _query_literals(self.user_question)
+        for passage in passages:
+            title = _query_literals(passage.get("title", ""))
+            if len(title & question) < 2:
+                continue
+            excerpt = passage["excerpt"].casefold()
+            # Carry an identifier the model searched for only when the evidence
+            # corroborates it in both the topic title and the passage.
+            for identifier in identifiers & title:
+                if re.search(rf"\b{identifier}\b", excerpt):
+                    self.passage_aliases.setdefault(identifier, set()).update(requested)
+
     def _search(self, query, focus, links_only, *, news=False):
         from ddgs import DDGS
         from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
@@ -618,11 +639,18 @@ class WebSearch:
         variants = iter(_search_queries(query, scope, focus))
         attempts = [(next(variants), backends), (query, _SEARCH_FALLBACK)]
         attempts.extend((variant, backends) for variant in variants)
+        relaxed = "" if news or links_only else _relaxed_search_query(
+            scope, sites, self.user_question,
+        )
+        if relaxed and relaxed not in {variant.casefold() for variant, _ in attempts}:
+            attempts.append((relaxed, backends))
         results, seen, failed = [], set(), set()
         for index, (variant, backend) in enumerate(attempts):
             if self.stopped():
                 raise InterruptedError("Web request interrupted.")
             if index > 1 and results:
+                break
+            if variant == relaxed and failed == {"provider_unavailable"}:
                 break
             try:
                 found = search(variant, backend=backend, max_results=8)
@@ -753,6 +781,13 @@ class WebSearch:
         link_query = " ".join(
             part for part in (query, focus, self.user_question, prior_topic) if part
         )
+        if sites or missed_sites:
+            topic = _query_literals(query)
+            aliases = sorted(
+                name for name, terms in self.passage_aliases.items() if len(topic & terms) >= 2
+            )
+            if aliases:
+                link_query = " ".join([*aliases[:3], link_query])
         lookup = focus or link_query
         visited = {urldefrag(url)[0] for url in (*candidates, *pages)}
         scoped = {
@@ -786,6 +821,7 @@ class WebSearch:
             pages, lookup,
         )
         if result:
+            self._remember_passage_aliases(result["passages"], query)
             links = _unvisited_links({**pages, **scoped}, link_query, visited, 2)
             leads = [{"url": url} for url in links]
             leads.extend(_alternate_links(result["passages"], links, results, lookup, sites))
@@ -1342,6 +1378,29 @@ def _search_queries(query, scope, focus):
         compact = " ".join(terms[:2] + description + ([detail] if detail else []))
         if compact.casefold() not in seen:
             yield compact
+
+
+def _relaxed_search_query(scope, sites, question):
+    from rag import _terms
+
+    terms = _terms(scope)
+    supplied = set(_terms(question))
+    guessed = {
+        term for term in terms if len(term) >= 3 and term.isalnum() and not term.isalpha()
+        and not term.isdigit()
+    } - supplied
+    shared = [term for term in terms if term in supplied]
+    if not guessed or len(shared) < 2:
+        return ""
+    # Try a broader discovery query only after a miss. Keep original identifiers,
+    # versions and site restrictions, and leave the evidence query unchanged.
+    essential = set(shared[:5])
+    essential.update(term for term in shared if any(char.isdigit() for char in term))
+    remaining = [term for term in terms if term not in guessed and term not in essential]
+    if remaining:
+        essential.add(remaining[-1])
+    return " ".join([*(term for term in terms if term in essential),
+                     *(f"site:{site}" for site in sites)])
 
 
 def _search_image_link(url, sites=()):

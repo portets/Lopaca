@@ -18,6 +18,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from settings import (
+    APP_DIR,
+    MODEL_DOWNLOADS,
+    MODEL_NO_THINKING_SAMPLING_DEFAULTS,
     MODEL_RECOMMENDATIONS,
     MODEL_SAMPLING_DEFAULTS,
     SERVER_LAUNCH_DEFAULTS,
@@ -78,11 +81,13 @@ _SAMPLING_FLAGS = {
     "temperature": "temp", "top_p": "top-p", "top_k": "top-k", "min_p": "min-p",
     "presence_penalty": "presence-penalty", "repetition_penalty": "repeat-penalty",
 }
+_FASTER_CONTEXT_MINIMUM = 16384
 
 
 def server_parameters(config):
     """Resolve defaults, the hardware tier, then saved settings for UI and argv."""
-    model = Path(config.get("model") or "").name.casefold()
+    model_path = Path(config.get("model") or "").expanduser()
+    model = model_path.name.casefold()
     sampling = next(
         (values for prefix, values in MODEL_SAMPLING_DEFAULTS.items() if model.startswith(prefix)),
         {},
@@ -95,6 +100,17 @@ def server_parameters(config):
     )
     if rule := MODEL_RECOMMENDATIONS.get(config.get("recommendation")):
         parameters.update(rule.launch_parameters)
+        if rule.faster != rule.balanced and (
+            model_path == APP_DIR / "models" / MODEL_DOWNLOADS[rule.faster].filename
+        ):
+            context = int(parameters["ctx-size"])
+            if context > _FASTER_CONTEXT_MINIMUM:
+                parameters["ctx-size"] = max(_FASTER_CONTEXT_MINIMUM, context // 2)
+            elif context == _FASTER_CONTEXT_MINIMUM:
+                parameters["cache-type-k"] = "q8_0"
+                flash = config.get("flash-attn") or parameters["flash-attn"]
+                if str(flash).strip() != "off":
+                    parameters["cache-type-v"] = "q8_0"
     for key in parameters.keys() & config.keys():
         value = config[key]
         if type(value) in (str, int, float) and str(value).strip():
@@ -119,6 +135,25 @@ def model_parameter_overrides(config):
         if not value or value == str(default):
             overrides.pop(key)
     return overrides
+
+
+def no_thinking_sampling(config):
+    """Override sampling defaults per request and inherit explicitly configured flags."""
+    model = Path(config.get("model") or "").name.casefold()
+    for prefix, defaults in MODEL_NO_THINKING_SAMPLING_DEFAULTS.items():
+        if model.startswith(prefix):
+            extra = {arg.partition("=")[0] for arg in shlex.split(config.get("extra", ""))}
+            sampling = {}
+            for key, value in defaults.items():
+                flag = _SAMPLING_FLAGS[key]
+                override = config.get(flag)
+                if "--" + flag in extra or (
+                    type(override) in (str, int, float) and str(override).strip()
+                ):
+                    continue
+                sampling["repeat_penalty" if key == "repetition_penalty" else key] = value
+            return sampling
+    return None
 
 
 def launch_command(config, server_url):

@@ -59,7 +59,7 @@ from memory import (
     recall_memories,
     view_memories,
 )
-from model_server import ModelServer, model_parameter_overrides
+from model_server import ModelServer, model_parameter_overrides, no_thinking_sampling
 from optional_features import (
     activate_optional_packages,
     install_optional_features,
@@ -1845,7 +1845,11 @@ class ChatController:
     def _connection_changed(self, connected):
         changed = self.connected is None or self.connected != connected
         self.connected = connected
-        self.client.use_server_sampling = bool(connected and self.model_server.running_config)
+        config = self.model_server.running_config if connected else None
+        self.client.use_server_sampling = bool(config)
+        sampling = no_thinking_sampling(config) if config else None
+        for client in (self.client, self._indexing_client, self.history_index.client):
+            client.no_thinking_sampling = sampling
         if not connected:
             self.client.vision_enabled = False
         if connected:

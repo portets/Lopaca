@@ -11,11 +11,12 @@ MODEL_SIZE = 1_197_629_632
 MODEL_SHA256 = "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340"
 _DIMENSIONS = 256
 _LABELS = ("none", "low", "medium", "high", "dubious")
-# Keep the score floor for no reasoning and a high margin for the highest effort.
+# Favor lower effort when scores are close. Apply score floors before the bias.
+_EFFORT_BIAS = {"none": 0.12, "low": 0.07, "medium": 0.03}
 _THRESHOLDS = {
-    "none": (0.33, 0.06),
-    "low": (0.21, 0.05),
-    "medium": (0.25, 0.075),
+    "none": (0.29, 0.038),
+    "low": (0.18, 0.034),
+    "medium": (0.25, 0.079),
     "high": (0.40, 0.22),
 }
 _EFFORT_REQUEST = re.compile(
@@ -127,20 +128,20 @@ def classify_thinking(vector):
         return None
     (score, label), (runner_up, alternative), (third, _) = sorted(
         (
-            (math.sumprod(vector, weights), name)
+            (math.sumprod(vector, weights) + _EFFORT_BIAS.get(name, 0), name)
             for name, weights in zip(_LABELS, _weight_rows(), strict=True)
         ),
         reverse=True,
     )[:3]
     if thresholds := _THRESHOLDS.get(label):
         minimum, margin = thresholds
-        if score >= minimum and score - runner_up >= margin:
+        if score - _EFFORT_BIAS.get(label, 0) >= minimum and score - runner_up >= margin:
             return label
         # High can win a closer decision against Medium when the other levels
         # are well behind. Keep the original margin against all other alternatives.
         if (
             label == "high" and alternative == "medium" and score >= minimum
-            and score - runner_up >= 0.08 and score - third >= 0.18
+            and score - runner_up >= 0.10 and score - third >= 0.18
         ):
             return label
     return None
