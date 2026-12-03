@@ -694,7 +694,7 @@ def markdown_label(text=""):
 
 def text_copy_button(tooltip, get_text):
     button = Gtk.Button(
-        icon_name="edit-copy-symbolic", tooltip_text=tooltip, has_frame=False,
+        icon_name="edit-copy-symbolic", tooltip_text=tooltip, has_frame=False, focus_on_click=False,
         css_classes=["copy-button", "muted"],
     )
     button.connect(

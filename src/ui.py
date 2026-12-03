@@ -1040,7 +1040,30 @@ class BubbleLayout(Gtk.LayoutManager):
         child.allocate(bubble_width, height, -1, transform)
 
 
+_TEXT_REDRAW_OFFSET = Gsk.Transform.new().translate(Graphene.Point().init(0.5, 0.5))
+_TEXT_REDRAW_OFFSET_INVERSE = _TEXT_REDRAW_OFFSET.invert()
+
+
+def _snapshot_text_area(widget, snapshot, snapshot_widget):
+    # Hinted glyphs can extend one pixel beyond GTK's reported ink bounds.
+    # GSK rounds dirty rectangles out at each fractional transform. The two
+    # translations cancel when drawn, so only the redraw region grows.
+    content = Gtk.Snapshot()
+    snapshot_widget(widget, content)
+    if (node := content.to_node()) is not None:
+        shifted = Gsk.TransformNode.new(node, _TEXT_REDRAW_OFFSET)
+        snapshot.append_node(Gsk.TransformNode.new(shifted, _TEXT_REDRAW_OFFSET_INVERSE))
+
+
+class PromptView(Gtk.TextView):
+    def do_snapshot(self, snapshot):
+        _snapshot_text_area(self, snapshot, Gtk.TextView.do_snapshot)
+
+
 class TranscriptViewport(Gtk.Viewport):
+    def do_snapshot(self, snapshot):
+        _snapshot_text_area(self, snapshot, Gtk.Viewport.do_snapshot)
+
     def do_size_allocate(self, width, height, baseline):
         adjustment = self.get_vadjustment()
         previous = adjustment.get_value()
@@ -1238,7 +1261,7 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _clear_message_selection(self, _gesture, _presses, x, y):
         clicked = self.pick(x, y, Gtk.PickFlags.DEFAULT)
-        while clicked is not None and not clicked.has_css_class("message"):
+        while clicked is not None and not clicked.has_css_class("message-row"):
             clicked = clicked.get_parent()
         pending = [self.transcript]
         while pending:
@@ -1256,27 +1279,48 @@ class ChatWindow(Adw.ApplicationWindow):
                 pending.append(child)
                 child = child.get_next_sibling()
 
-    def _transcript_pointer_event(self, controller, _event):
-        # Selectable labels claim the click gesture, but capture still sees its release.
+    def _prompt_pointer_event(self, controller, _event):
+        # Buttons and selectable labels can claim the gesture before it bubbles.
         event = controller.get_current_event()
         if (
             isinstance(event, Gdk.ButtonEvent)
             and event.get_event_type() == Gdk.EventType.BUTTON_RELEASE
             and event.get_button() == 1
         ):
-            GLib.idle_add(self._restore_prompt_focus)
+            focused = self.get_focus()
+            button = isinstance(focused, Gtk.Button) and not any(
+                focused.get_ancestor(kind) for kind in (Gtk.DropDown, Gtk.MenuButton)
+            )
+            chat_text = isinstance(focused, Gtk.Label) and focused.is_ancestor(self.transcript)
+            if button or chat_text:
+                self._queue_prompt_focus()
         return False
+
+    def _queue_prompt_focus(self, *_):
+        GLib.idle_add(self._restore_prompt_focus)
+
+    def _dialog_focus_changed(self, *_):
+        if self.get_visible_dialog() is None:
+            self._queue_prompt_focus()
 
     def _restore_prompt_focus(self):
         focused = self.get_focus()
         if (
-            isinstance(focused, Gtk.Label)
-            and focused.is_ancestor(self.transcript)
-            and focused.get_selectable()
-            and not focused.get_selection_bounds()[0]
+            self.get_visible_dialog() is None
+            and not (focused and focused.get_ancestor(Gtk.Popover))
+            and not (isinstance(focused, Gtk.Label) and focused.get_selection_bounds()[0])
         ):
             self.prompt.grab_focus()
         return GLib.SOURCE_REMOVE
+
+    def _restore_focus_after_dropdown(self, dropdown):
+        # GTK builds the dropdown's popover as a direct child.
+        child = dropdown.get_first_child()
+        while child is not None:
+            if isinstance(child, Gtk.Popover):
+                child.connect("closed", self._queue_prompt_focus)
+                break
+            child = child.get_next_sibling()
 
     def _build_ui(self):
         clicks = Gtk.GestureClick()
@@ -1284,6 +1328,10 @@ class ChatWindow(Adw.ApplicationWindow):
         clicks.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         clicks.connect("pressed", self._clear_message_selection)
         self.add_controller(clicks)
+        pointer = Gtk.EventControllerLegacy(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        pointer.connect("event", self._prompt_pointer_event)
+        self.add_controller(pointer)
+        self.connect("notify::visible-dialog", self._dialog_focus_changed)
         toolbar = Adw.ToolbarView()
         toolbar.add_css_class("app-toolbar")
         header_bar = Adw.HeaderBar()
@@ -1369,10 +1417,6 @@ class ChatWindow(Adw.ApplicationWindow):
         main.append(header)
         self.transcript = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.transcript.add_css_class("transcript")
-        transcript_pointer = Gtk.EventControllerLegacy()
-        transcript_pointer.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        transcript_pointer.connect("event", self._transcript_pointer_event)
-        self.transcript.add_controller(transcript_pointer)
         self.transcript_scroll = Gtk.ScrolledWindow()
         self.transcript_scroll.add_css_class("main-transcript-scroll")
         self.transcript_scroll.add_css_class("transcript-scroll")
@@ -1432,7 +1476,7 @@ class ChatWindow(Adw.ApplicationWindow):
         inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         inner.add_css_class("composer-content")
         frame.set_child(inner)
-        self.prompt = Gtk.TextView()
+        self.prompt = PromptView()
         self.prompt.add_css_class("prompt-view")
         self.prompt.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.prompt.set_accepts_tab(False)
@@ -1472,6 +1516,7 @@ class ChatWindow(Adw.ApplicationWindow):
         self.thinking_label.add_css_class("muted")
         actions.append(self.thinking_label)
         self.thinking_dropdown = Gtk.DropDown.new_from_strings(["auto"])
+        self._restore_focus_after_dropdown(self.thinking_dropdown)
         self.thinking_dropdown.add_css_class("thinking-dropdown")
         self.thinking_dropdown.set_valign(Gtk.Align.CENTER)
         self._thinking_values = [None]
@@ -1495,6 +1540,7 @@ class ChatWindow(Adw.ApplicationWindow):
         model_label.add_css_class("muted")
         self._model_picker.append(model_label)
         self._model_dropdown = Gtk.DropDown(valign=Gtk.Align.CENTER)
+        self._restore_focus_after_dropdown(self._model_dropdown)
         self._model_dropdown.set_list_factory(self._model_dropdown.get_factory())
         role_factory = Gtk.SignalListItemFactory()
         role_factory.connect("setup", lambda _, row: row.set_child(Gtk.Label(xalign=0)))
@@ -1512,18 +1558,10 @@ class ChatWindow(Adw.ApplicationWindow):
         return self._model_picker
 
     def _update_model_picker(self):
-        keys = self.controller.installed_models()
+        keys, roles, entries = self.controller.model_picker_entries()
         self._model_picker.set_visible(len(keys) > 1)
         if len(keys) < 2:
             return
-        rule = MODEL_RECOMMENDATIONS[self.controller.model_recommendation()]
-        roles = {}
-        for role in ("balanced", "faster", "better"):
-            roles.setdefault(getattr(rule, role), role.title())
-        entries = self.controller.custom_model_files().get("model", {})
-        keys = tuple(key for key in roles if key in keys) + self.controller.custom_models_in_order(
-            (key for key in keys if key not in roles), entries
-        )
         labels = tuple(
             f"{roles.get(key, 'Custom')}: {asset.name} · {asset.quantization}"
             if (asset := MODEL_DOWNLOADS.get(key)) else
@@ -2138,8 +2176,7 @@ class ChatWindow(Adw.ApplicationWindow):
             )
         return row
 
-    @staticmethod
-    def _chat_options_menu(anchor, sections):
+    def _chat_options_menu(self, anchor, sections):
         menu = Gio.Menu()
         actions = Gio.SimpleActionGroup()
         for group, choices in enumerate(sections):
@@ -2157,6 +2194,7 @@ class ChatWindow(Adw.ApplicationWindow):
         popover.set_halign(Gtk.Align.START)
         popover.set_has_arrow(False)
         popover.connect("closed", lambda menu: menu.set_pointing_to(None))
+        popover.connect("closed", self._queue_prompt_focus)
         return popover
 
     @staticmethod

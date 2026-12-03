@@ -1922,6 +1922,18 @@ class ChatController:
             if Path(path).expanduser().is_file()
         )
 
+    def model_picker_entries(self):
+        keys = self.installed_models()
+        rule = MODEL_RECOMMENDATIONS[self.model_recommendation()]
+        roles = {}
+        for role in ("balanced", "faster", "better"):
+            roles.setdefault(getattr(rule, role), role.title())
+        custom = self.custom_model_files().get("model", {})
+        ordered = tuple(key for key in roles if key in keys) + self.custom_models_in_order(
+            (key for key in keys if key not in roles), custom,
+        )
+        return ordered, roles, custom
+
     def installed_model_path(self, key):
         return model_path(self.store.root.parent, key) if key in MODEL_DOWNLOADS else (
             Path(key).expanduser()
@@ -2144,6 +2156,9 @@ class ChatController:
                 self.set_model_server_config(paths)
                 if delete:
                     self._remove_model_files(delete)
+                self._connection_changed(False)
+                if delete and (keys := self.model_picker_entries()[0]):
+                    self.request_model_switch(keys[0])
                 self.view.refresh_model_configuration()
             except OSError as exc:
                 self.view._show_alert("Could not unload model", str(exc))
