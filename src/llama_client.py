@@ -991,6 +991,7 @@ class LlamaClient:
                         output = handle_tool_call(
                             call, files, allow_project_writes=enabled,
                             on_missing_dependency=warn_tool_dependency,
+                            fallback_to_knowledge=web_search.remaining,
                             web_search=(
                                 web_search if name == "search_web" and web_enabled() else None
                             ),
@@ -1011,6 +1012,14 @@ class LlamaClient:
                         )
                         for call, message in zip(calls, history[round_start + 1:], strict=True)
                     )
+                    if not web_search.remaining and all(
+                        json.loads(args).get("pattern", "**/*") == "**/*"
+                        and json.loads(output).get("matches") == []
+                        for args, output in search
+                    ):
+                        # After web research runs out, rephrasing the same
+                        # empty chat-file search still does not add evidence.
+                        search = []
                 repeated_search = search is not None and search == previous_search
                 previous_search = search
                 if repeated_search:

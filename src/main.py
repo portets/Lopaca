@@ -2556,8 +2556,9 @@ class ChatController:
                 "sources. Stop looking once you can answer every requested part. Cite the most "
                 "direct source beside the fact it supports. One link is enough if it covers "
                 "the answer. Add sources only for distinct evidence or when the user requests "
-                "more. For a specific fact or quotation, give the evidence and only the context "
-                "needed to understand it. If focused web lookups fall short, state the gap. "
+                "more. For a specific fact or quotation, give the evidence once with its "
+                "citation and enough context to understand it. If focused lookups fall short, "
+                "state the gap. "
                 "Switch to a local "
                 "source only if you have reason to expect it contains the missing evidence."
             )

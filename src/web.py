@@ -53,6 +53,8 @@ _PAGE_CHECKS = ThreadPoolExecutor(max_workers=5, thread_name_prefix="web-page-ch
 _PAGE_IMPORT_LOCK = Lock()
 _SEARCH_READ_TIMEOUT = 3
 _SEARCH_PAGE_LIMIT = 3
+_SEARCH_BACKENDS = "duckduckgo,brave,yahoo"
+_SEARCH_FALLBACK = "yahoo"
 _FOCUSED_CHUNK_CHARS = 360
 _SITE_FILTER = re.compile(r"(?:^|\s)site:([a-zA-Z0-9.-]+)(?=\s|$)", re.IGNORECASE)
 _LINK_ALIAS = re.compile(r"(.+?)\s*\(([a-z]+\d+[a-z\d]*)\)", re.IGNORECASE)
@@ -68,12 +70,10 @@ _PAGE_DATE_FIELDS = {
     "dc.date.modified": "updated_date",
 }
 _WEB_CALLS_PER_REPLY = 8
-_WEB_FINISH = "Stop looking. Answer what you can. Say what you couldn't verify."
-_WEB_EVIDENCE_NOTE = (
-    "These excerpts were read from the linked pages. If they contain the requested wording "
-    "and link, quote and cite them now. Open a page only for evidence missing here."
-)
+_WEB_FINISH = "Web limit reached. Answer now. Flag gaps. Skip speculative local reads."
+_WEB_EVIDENCE_NOTE = "If the passages answer the question, cite them and stop using tools."
 _PYPI_JSON_PATH = re.compile(r"/pypi/[\w.-]+(?:/[\w.!+-]+)?/json/?")
+_GITHUB_RELEASE_PATH = re.compile(r"/[^/]+/[^/]+/releases/tag/.+")
 _HEADERS = {
     "Accept": "image/*",
     "User-Agent": "Lopaca (https://github.com/portets/Lopaca)",
@@ -519,6 +519,7 @@ class WebSearch:
         self.read_excerpts = {}
         self.page_access = {}
         self.avoid_pages = set()
+        self.missed_scope = None
         self.calls_left = _WEB_CALLS_PER_REPLY
         self.byte_budget = min(8000, max(1800, (context_capacity or 16384) // 2))
         self.bytes_left = self.byte_budget
@@ -530,16 +531,18 @@ class WebSearch:
     def _result_budget(self):
         return min(3200, self.byte_budget * 3 // 4, self.bytes_left) - 96
 
-    def __call__(self, query="", url="", focus="", snippets_only=False):
+    def __call__(self, query="", url="", focus="", links_only=False):
         if not all(isinstance(value, str) for value in (query, url, focus)):
             raise ValueError("Supply a search query, URL, or page focus as text.")
-        if not isinstance(snippets_only, bool):
-            raise ValueError("Set snippets_only to true or false.")
+        if not isinstance(links_only, bool):
+            raise ValueError("Set links_only to true or false.")
         query, url, focus = query.strip(), url.strip(), focus.strip()
-        if bool(query) == bool(url):
-            raise ValueError("Supply either a search query or one URL.")
-        if snippets_only and url:
-            raise ValueError("Use snippets_only with a search query.")
+        if not (query or url):
+            raise ValueError("Supply a search query or one URL.")
+        if links_only and not query:
+            raise ValueError("Use links_only with a search query.")
+        if url and not links_only and not focus:
+            focus = query
         if len(focus) > 300:
             raise ValueError("Use a page focus of at most 300 characters.")
         if self.stopped():
@@ -550,9 +553,17 @@ class WebSearch:
             )
         self.calls_left -= 1
         try:
-            result = (
-                self._search(query, focus, snippets_only) if query else self._read(url, focus)
-            )
+            if url and not links_only:
+                try:
+                    result = self._read(url, focus)
+                except (OSError, ValueError):
+                    if not query:
+                        raise
+                    result = {}
+                if query and not result.get("passages") and result.get("status") != "same_passages":
+                    result = self._search(query, focus, False)
+            else:
+                result = self._search(query, focus, links_only)
         except ImportError as exc:
             raise OSError(
                 "Web search libraries could not load. Reinstall Optional Features."
@@ -571,42 +582,92 @@ class WebSearch:
             result["research_status"] = _WEB_FINISH
         return result
 
-    def _search(self, query, focus, snippets_only):
+    def _search(self, query, focus, links_only):
         from ddgs import DDGS
-        from ddgs.exceptions import DDGSException
+        from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
         if len(query) > 300:
             raise ValueError("Use a search query of at most 300 characters.")
         engine = DDGS(timeout=4)
-        options = {"backend": "duckduckgo,brave,yahoo", "max_results": 8}
         sites = tuple(site.lower().removeprefix("www.") for site in _SITE_FILTER.findall(query))
         scope = _SITE_FILTER.sub(" ", query).strip()
-        results = []
-        for variant in _search_queries(query, scope, focus):
+        variants = iter(_search_queries(query, scope, focus))
+        attempts = [(next(variants), _SEARCH_BACKENDS), (query, _SEARCH_FALLBACK)]
+        attempts.extend((variant, _SEARCH_BACKENDS) for variant in variants)
+        results, seen, failed = [], set(), set()
+        for index, (variant, backend) in enumerate(attempts):
             if self.stopped():
                 raise InterruptedError("Web request interrupted.")
-            if not variant:
-                continue
-            with suppress(DDGSException):
-                results = _search_candidates(engine.text(variant, **options), sites)
-            if results:
+            if index > 1 and results:
                 break
+            try:
+                found = engine.text(variant, backend=backend, max_results=8)
+            except (RatelimitException, TimeoutException):
+                failed.add("provider_unavailable")
+                continue
+            except DDGSException:
+                # DDGS also uses this exception when every backend returns nothing.
+                failed.add("no_usable_results")
+                continue
+            candidates = _search_candidates(found, sites, scope, focus)
+            if not candidates:
+                failed.add("no_results_in_scope" if found and sites else "no_usable_results")
+                continue
+            fresh = [candidate for candidate in candidates if candidate["url"] not in seen]
+            for result in fresh:
+                url = result["url"]
+                self.titles[url] = result["title"]
+                seen.add(url)
+            results.extend(fresh)
+            if links_only:
+                break
+            if fresh and (evidence := self._search_evidence(fresh, scope, focus, sites)):
+                return evidence
         if not results:
-            raise OSError("Web search is unavailable or returned no results. Try another query.")
-        for result in results:
-            self.titles[result["url"]] = result["title"]
-        if not snippets_only and (evidence := self._search_evidence(results, scope, focus, sites)):
-            return evidence
+            if sites and not links_only:
+                self.missed_scope = (sites, scope)
+            if "no_results_in_scope" in failed:
+                return {
+                    "status": "no_results_in_scope",
+                    "error": "Search returned no usable results from the requested sites.",
+                }
+            if failed == {"provider_unavailable"}:
+                return {
+                    "status": "provider_unavailable",
+                    "error": "The search providers timed out or rate-limited the request.",
+                }
+            return {"status": "no_usable_results", "error": "Search returned no usable results."}
         self._check_results(results, sites)
-        selected = []
-        for result in results:
-            if _result_size({"results": [*selected, result]}) <= self._result_budget():
-                selected.append(result)
-        if not selected:
+        result = self._with_links({}, results, limit=4)
+        if not result:
             return {"error": "Search results could not fit in the remaining web context."}
-        return {"results": selected}
+        return result
+
+    def _with_links(self, result, leads, *, limit):
+        links = []
+        for lead in leads:
+            if _result_size({**result, "links": [*links, lead]}) <= self._result_budget():
+                links.append(lead)
+            if len(links) == limit:
+                break
+        return {**result, "links": links} if links else result
 
     def _search_evidence(self, results, query, focus, sites):
+        from rag import _query_literals
+
+        missed_sites, prior_topic = (), ""
+        if not sites and self.missed_scope:
+            prior_sites, prior_query = self.missed_scope
+            before, after = _query_literals(prior_query), _query_literals(query)
+            if len(before & after) >= max(2, min(len(before), len(after)) // 2):
+                missed_sites = prior_sites
+                prior_topic = prior_query
+                # A broader retry may find the requested source lower in the results.
+                results = sorted(
+                    results,
+                    key=lambda item: _matches_sites(urlsplit(item["url"]).hostname, missed_sites),
+                    reverse=True,
+                )
         candidates = [
             result["url"] for result in results
             if not urlsplit(result["url"]).path.lower().endswith(".pdf")
@@ -614,44 +675,57 @@ class WebSearch:
         pages = self._fetch_pages(candidates, focus, sites)
         # Keep the original question local. Discovery providers receive only
         # the model's explicit search query.
-        lookup = focus or " ".join(part for part in (query, self.user_question) if part)
-        link_query = f"{query} {focus}" if focus else lookup
+        link_query = " ".join(
+            part for part in (query, focus, self.user_question, prior_topic) if part
+        )
+        lookup = focus or link_query
         visited = {urldefrag(url)[0] for url in (*candidates, *pages)}
-        frontier = pages
+        scoped = {
+            url: page for url, page in pages.items()
+            if missed_sites and _matches_sites(urlsplit(url).hostname, missed_sites)
+        }
+        if missed_sites and not scoped:
+            targets = _unvisited_links(pages, link_query, visited, 2, external_sites=missed_sites)
+            if targets:
+                scoped = self._fetch_pages(targets, focus, missed_sites)
+                visited.update(urldefrag(url)[0] for url in scoped)
+        if scoped:
+            self.missed_scope = None
+        frontier = scoped or pages
         for limit in (2, 1):
             targets = _unvisited_links(frontier, link_query, visited, limit)
             if not targets:
                 break
-            linked = self._fetch_pages(targets, focus, sites)
-            pages.update(linked)
+            linked = self._fetch_pages(targets, focus, missed_sites if scoped else sites)
+            (scoped or pages).update(linked)
             # Continue once through document landing pages, not through each
             # section fetched by an anchored link.
             frontier = {url: page for url, page in linked.items() if not urlsplit(url).fragment}
-        result = self._rank_pages(pages, lookup)
+        if scoped and frontier:
+            # A recovered site may end at a table of contents. Read its best
+            # section link while still inside this search call.
+            targets = _unvisited_links(frontier, link_query, visited, 1)
+            if targets and urlsplit(targets[0]).fragment:
+                scoped.update(self._fetch_pages(targets, focus, missed_sites))
+        result = (self._rank_pages(scoped, lookup) if scoped else None) or self._rank_pages(
+            pages, lookup,
+        )
         if result:
-            links = _unvisited_links(pages, link_query, visited, 2)
-            if links and _result_size({**result, "related_links": links}) <= self._result_budget():
-                result["related_links"] = links
-            alternatives = []
-            for source in _other_sources(result, results, lookup, sites):
-                option = [*alternatives, source]
-                if _result_size({**result, "other_sources": option}) <= self._result_budget():
-                    alternatives.append(source)
-                if len(alternatives) == 2:
-                    break
-            if alternatives:
-                result["other_sources"] = alternatives
+            links = _unvisited_links({**pages, **scoped}, link_query, visited, 2)
+            leads = [{"url": url} for url in links]
+            leads.extend(_alternate_links(result["passages"], links, results, lookup, sites))
+            result = self._with_links(result, leads, limit=4)
         return result
 
-    def _fetch_pages(self, urls, focus, sites=()):
+    def _fetch_pages(self, urls, focus, sites=(), *, timeout=_SEARCH_READ_TIMEOUT):
         pending = {
             url: _PAGE_CHECKS.submit(
                 self._load_page, url, self.titles.get(url, ""),
-                focus, timeout=_SEARCH_READ_TIMEOUT, sites=sites,
+                focus, timeout=timeout, sites=sites,
             )
             for url in urls if url not in self.pages
         }
-        done, unfinished = wait(pending.values(), timeout=_SEARCH_READ_TIMEOUT + 0.25)
+        done, unfinished = wait(pending.values(), timeout=timeout + 0.25)
         for future in unfinished:
             future.cancel()
         for url, future in pending.items():
@@ -694,8 +768,8 @@ class WebSearch:
             query, chunks, vector_rank=self.vector_rank, stopped=self.stopped,
         )
         lines = {url: page[1].splitlines() for url, page in pages.items()}
-        result = {"origin": "fetched_page_text", "note": _WEB_EVIDENCE_NOTE, "evidence": []}
-        evidence, seen, spans = result["evidence"], set(), {}
+        result = {"note": _WEB_EVIDENCE_NOTE, "passages": []}
+        passages, seen, spans = result["passages"], set(), {}
         for url, section, first, last, body in rows:
             meta, _, anchors, _ = pages[url]
             if body.strip() in seen or any(
@@ -717,12 +791,12 @@ class WebSearch:
                 **meta, "url": citation,
                 "excerpt": _format_web_passage(lines[url], section, first, last, body),
             }
-            if _result_size({**result, "evidence": [*evidence, entry]}) <= self._result_budget():
-                evidence.append(entry)
+            if _result_size({**result, "passages": [*passages, entry]}) <= self._result_budget():
+                passages.append(entry)
                 seen.add(body.strip())
                 spans.setdefault(url, []).append((first, last))
                 self.pages[citation] = pages[url]
-        return result if evidence else None
+        return result if passages else None
 
     def _check_results(self, results, sites=()):
         pending = {
@@ -765,15 +839,16 @@ class WebSearch:
                 return page[0]
             self._cache_page(url, page)
         meta, text, anchors, _ = page
-        result = {**meta, "excerpt": "", "status": "no_query_match"}
+        passage = {**meta, "excerpt": ""}
         if fragment := urlsplit(url).fragment:
-            result["url"] = f"{urldefrag(meta['url'])[0]}#{fragment}"
+            passage["url"] = f"{urldefrag(meta['url'])[0]}#{fragment}"
+        result = {"passages": [passage], "status": "preview"}
         budget = self._result_budget() - _result_size(result)
         excerpt, matched, section_url = _page_excerpt(
-            result["url"], text, anchors, focus, budget=min(budget, 2000),
+            passage["url"], text, anchors, focus, budget=min(budget, 2000),
             vector_rank=self.vector_rank, stopped=self.stopped,
         )
-        result.update(excerpt=excerpt, url=section_url)
+        passage.update(excerpt=excerpt, url=section_url)
         if matched:
             del result["status"]
         if focus and excerpt:
@@ -785,10 +860,31 @@ class WebSearch:
                     "note": "Passages already returned. Use them or follow a relevant link.",
                 }
         if focus and (not matched or not urlsplit(section_url).fragment):
-            links = _related_pages({meta["url"]: page}, focus)[:2]
-            if links and _result_size({**result, "related_links": links}) <= self._result_budget():
-                result["related_links"] = links
+            link_query = f"{focus} {self.user_question}"
+            if not fragment:
+                linked = self._read_linked_section(page, link_query, focus)
+                if linked:
+                    return self._rank_pages({**linked, meta["url"]: page}, focus) or result
+            links = ({"url": link} for link in _related_pages({meta["url"]: page}, link_query))
+            result = self._with_links(result, links, limit=2)
         return result
+
+    def _read_linked_section(self, page, query, focus):
+        url = page[0]["url"]
+        sites = (urlsplit(url).hostname,)
+        pages = {url: page}
+        visited = {urldefrag(url)[0]}
+        deadline = monotonic() + 5
+        # A document's landing page can lead to a separate table of contents.
+        for _ in range(3):
+            targets = _unvisited_links(pages, query, visited, 1, targeted=True)
+            timeout = min(_SEARCH_READ_TIMEOUT, deadline - monotonic())
+            if not targets or timeout <= 0:
+                break
+            pages = self._fetch_pages(targets, focus, sites, timeout=timeout)
+            if any(urlsplit(url).fragment for url in pages):
+                return pages
+        return {}
 
     def _load_page(self, url, title, focus, *, timeout, sites=()):
         parts = urlsplit(url)
@@ -818,36 +914,44 @@ class WebSearch:
                     item["filename"] for item in metadata["urls"]
                     if item["filename"].endswith(".whl")
                 ]
+                if isinstance(info.get("release_url"), str) and info["release_url"]:
+                    result["release_url"] = info["release_url"]
                 dependencies = [
                     spec for spec in info.get("requires_dist") or []
                     if not re.fullmatch(r""".*;\s*extra == ['"][^'"]+['"]""", spec)
                 ]
             except (AttributeError, KeyError, TypeError) as exc:
                 raise ValueError("The PyPI metadata could not be read.") from exc
-            # Ignore descriptions and old releases. Report package metadata and
-            # list the artifacts most relevant to the requested platform.
-            terms = set(re.findall(r"[a-z0-9]+", focus.lower()))
-            wheels.sort(key=lambda name: -len(
-                terms.intersection(re.findall(r"[a-z0-9]+", name.lower()))
-            ))
+            _rank_wheels(wheels, f"{focus} {self.user_question}")
             lines = [
                 f"Requires-Python: {info.get('requires_python') or 'Not declared'}",
-                f"Wheels ({len(wheels)} total):", *wheels[:10],
+                f"Wheels ({len(wheels)} total):", *wheels[:1],
                 "Requires-Dist (base install):", *(dependencies or ["None declared"]),
             ]
-            result.update(excerpt="", truncated=True)
+            if len(wheels) > 1:
+                lines.extend(("More wheel filenames:", *wheels[1:10]))
+            result.update(
+                excerpt="", truncated=True, wheel_count=len(wheels),
+                universal_wheel=any(
+                    name.endswith(("-py3-none-any.whl", "-py2.py3-none-any.whl")) for name in wheels
+                ),
+                note="Wheel filenames may be omitted. Use listed files as positive evidence only.",
+            )
             selected = []
             for line in lines:
                 excerpt = "\n".join([*selected, line])
-                if _result_size({**result, "excerpt": excerpt}) > self._result_budget():
+                if _result_size({"passages": [{**result, "excerpt": excerpt}]}) > (
+                    self._result_budget()
+                ):
                     break
                 result["excerpt"] = excerpt
                 selected.append(line)
             else:
                 if len(wheels) <= 10:
                     del result["truncated"]
+                    del result["note"]
             # The public JSON endpoint already supplies only the fields needed here.
-            return result, "", anchors, links
+            return {"passages": [result]}, "", anchors, links
         if headers.get_content_type() == "text/plain":
             charset = headers.get_content_charset() or "utf-8"
             try:
@@ -861,7 +965,7 @@ class WebSearch:
             if tree is not None:
                 if page_title := _snippet(tree.findtext(".//title", ""), 200):
                     result["title"] = page_title
-                result.update(_page_dates(tree))
+                result.update(_page_dates(tree, url))
                 anchors, links = _page_links(tree, url)
                 text = extract(
                     tree, url=url, output_format="markdown",
@@ -875,7 +979,25 @@ class WebSearch:
         return result, text, anchors, links
 
 
-def _page_dates(tree):
+def _rank_wheels(wheels, focus):
+    words = set(re.findall(r"[a-z0-9]+", focus.casefold()))
+    if words & {"arm64", "aarch64"}:
+        words.update(("arm64", "aarch64"))
+    if version := re.search(r"\b(?:cpython|python)\s+3\.(\d+)\b", focus, re.IGNORECASE):
+        words.add(f"cp3{version[1]}")
+    def relevance(filename):
+        name = filename.casefold()
+        platform = name.removesuffix(".whl").rsplit("-", 1)[-1]
+        tags = set(re.findall(r"[a-z0-9]+", platform))
+        return (
+            len(words & tags) + ("linux" in words and "linux" in platform),
+            len(words.intersection(re.findall(r"[a-z0-9]+", name))),
+        )
+
+    wheels.sort(key=relevance, reverse=True)
+
+
+def _page_dates(tree, url):
     dates = {}
     # Publish only explicit metadata. General date detection can mistake examples,
     # copyright notices, or unrelated article links for the page's own date.
@@ -885,6 +1007,16 @@ def _page_dates(tree):
         if (field := _PAGE_DATE_FIELDS.get(key.lower())) and field not in dates:
             with suppress(ValueError):
                 dates[field] = date.fromisoformat(value.strip()[:10]).isoformat()
+    parts = urlsplit(url)
+    if (
+        "published_date" not in dates and parts.hostname == "github.com"
+        and _GITHUB_RELEASE_PATH.fullmatch(parts.path)
+    ):
+        # The release header uses a different time element from signed commits.
+        times = tree.xpath("//relative-time[@prefix='']/@datetime")
+        if len(times) == 1:
+            with suppress(ValueError):
+                dates["published_date"] = date.fromisoformat(times[0][:10]).isoformat()
     return dates
 
 
@@ -915,7 +1047,6 @@ def _page_links(tree, url):
                     aliases.append(alternate)
                 anchors.setdefault(title, []).append(aliases)
     links = {}
-    host = urlsplit(url).hostname
     nodes = tree.xpath("//main//a[@href] | //article//a[@href]") or tree.xpath("//body//a[@href]")
     for node in nodes:
         with suppress(ValueError):
@@ -923,7 +1054,7 @@ def _page_links(tree, url):
             parts = urlsplit(dest)
             if (
                 len(dest) <= 600 and parts.scheme in {"http", "https"}
-                and parts.hostname == host and parts.username is None
+                and parts.hostname and parts.username is None
                 and urldefrag(dest)[0] != urldefrag(url)[0]
                 and Path(parts.path).suffix.lower() not in {
                     ".pdf", ".zip", ".gz", ".svg", ".jpg", ".png",
@@ -940,10 +1071,11 @@ def _page_links(tree, url):
     return anchors, tuple(links.items())
 
 
-def _related_pages(pages, query):
+def _related_pages(pages, query, *, external_sites=(), targeted=False):
     from rag import _query_literals
 
     terms = _query_literals(query)
+    phrase = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
     identifiers = {term for term in terms if any(c.isalpha() for c in term)
                    and any(c.isdigit() for c in term)}
     # Documentation links can spell out a technical term and give its short
@@ -956,9 +1088,15 @@ def _related_pages(pages, query):
                 identifiers.add(alias[2].casefold())
     terms.update(identifiers)
     scores = {}
-    for _, _, _, links in pages.values():
+    for source, (_, _, _, links) in pages.items():
+        source_host = urlsplit(source).hostname
         for url, (label, context) in links:
             parts = urlsplit(url)
+            if external_sites:
+                if not _matches_sites(parts.hostname, external_sites):
+                    continue
+            elif parts.hostname != source_host:
+                continue
             clue = " ".join((label, parts.path.rsplit("/", 1)[-1], parts.fragment))
             direct = len(terms & _query_literals(clue))
             nearby = len(terms & _query_literals(context)) if parts.fragment else 0
@@ -967,16 +1105,20 @@ def _related_pages(pages, query):
             # a generic navigation page mentioning the same product.
             section_hits = terms & (anchor_terms | _query_literals(label)) if parts.fragment else ()
             specificity = len(identifiers.intersection(section_hits))
+            label_terms = re.findall(r"\w+", label.casefold())
+            named = len(label_terms) > 1 and (" " + " ".join(label_terms) + " ") in phrase
+            if targeted and not (specificity or named):
+                continue
             score = 2 * direct + min(nearby, 3) + min(len(section_hits) * 2, 4)
             if score >= 3:
-                priority = (specificity, score)
-                scores[url] = max(priority, scores.get(url, (0, 0)))
+                priority = (specificity, named, score)
+                scores[url] = max(priority, scores.get(url, priority))
     return sorted(scores, key=scores.get, reverse=True)
 
 
-def _unvisited_links(pages, query, visited, limit):
+def _unvisited_links(pages, query, visited, limit, *, external_sites=(), targeted=False):
     targets = []
-    for url in _related_pages(pages, query):
+    for url in _related_pages(pages, query, external_sites=external_sites, targeted=targeted):
         base = urldefrag(url)[0]
         if base in visited:
             continue
@@ -1125,7 +1267,9 @@ def _search_queries(query, scope, focus):
             yield compact
 
 
-def _search_candidates(found, sites):
+def _search_candidates(found, sites, query="", focus=""):
+    from rag import _query_literals
+
     results, seen = [], set()
     for item in found:
         raw_url = item.get("href", "")
@@ -1150,6 +1294,21 @@ def _search_candidates(found, sites):
                 continue
             seen.add(url)
             results.append({"title": title, "url": url, "snippet": snippet})
+    topic = _query_literals(query)
+    details = _query_literals(focus) - topic
+    identifiers = {term for term in topic | details if any(char.isdigit() for char in term)}
+
+    def relevance(result):
+        title = _query_literals(result["title"])
+        words = title | _query_literals(result["snippet"])
+        return (
+            len(words & topic) + len(title & topic)
+            + len(words & details) + 2 * len(words & identifiers)
+        )
+
+    # Leave one slot for the provider's top hit. Snippet matches can favor
+    # lookalike pages over the official source when the latter has a short snippet.
+    results[1:] = sorted(results[1:], key=relevance, reverse=True)
     return _diverse_results(results)[:4]
 
 
@@ -1159,17 +1318,17 @@ def _matches_sites(host, sites):
     )
 
 
-def _other_sources(result, candidates, query, sites):
+def _alternate_links(passages, related_links, candidates, query, sites):
     """Offer alternate leads without claiming they support the answer."""
     from rag import _query_literals
 
     terms = _query_literals(query)
     used = {
         urldefrag(url)[0]
-        for url in (*result.get("related_links", ()), *(r["url"] for r in result["evidence"]))
+        for url in (*related_links, *(r["url"] for r in passages))
     }
     ranked = {}
-    for evidence in result["evidence"]:
+    for evidence in passages:
         host = urlsplit(evidence["url"]).hostname
         for title, url in _PASSAGE_LINK.findall(evidence["excerpt"]):
             with suppress(ValueError):
@@ -1178,13 +1337,13 @@ def _other_sources(result, candidates, query, sites):
                     continue
                 score = len(terms & _query_literals(title + " " + unquote(url.rsplit("/", 1)[-1])))
                 if score:
-                    ranked.setdefault(url, ((1, score), title, "linked_from_excerpt"))
+                    ranked.setdefault(url, ((1, score), title))
     for candidate in candidates:
         url, title = candidate["url"], candidate["title"]
         score = len(terms & _query_literals(title + " " + candidate["snippet"]))
-        ranked.setdefault(url, ((0, score), title, "search_result"))
+        ranked.setdefault(url, ((0, score), title))
     ordered = sorted(ranked.items(), key=lambda item: item[1][0], reverse=True)
-    for url, (_, title, origin) in ordered:
+    for url, (_, title) in ordered:
         base = urldefrag(url)[0]
         with suppress(ValueError):
             parts = urlsplit(url)
@@ -1194,7 +1353,7 @@ def _other_sources(result, candidates, query, sites):
                 and _matches_sites(parts.hostname, sites)
             ):
                 used.add(base)
-                yield {"title": _snippet(title, 100), "url": url, "origin": origin}
+                yield {"title": _snippet(title, 100), "url": url}
 
 
 def _diverse_results(results):
