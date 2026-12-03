@@ -27,6 +27,7 @@ from packs import (
     publishing_metadata,
     read_search_vector_state,
     search_pack_vectors,
+    verify_index_integrity,
 )
 from packs import read_manifest as index_manifest
 from rag import (
@@ -1220,7 +1221,7 @@ class KnowledgeLibrary:
         with self.lock:
             return bool(self._active())
 
-    def import_pack(self, path, progress=None, *, _consume=False):
+    def import_pack(self, path, progress=None, *, _consume=False, _checksum_verified=False):
         def report(stage):
             if progress:
                 progress(stage, None, None, None)
@@ -1240,8 +1241,8 @@ class KnowledgeLibrary:
                         check_index(db)
                         if error := compatibility_error(manifest):
                             raise ValueError(error)
-                        if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                            raise ValueError("Invalid indexed pack.")
+                        if not (_consume and _checksum_verified):
+                            verify_index_integrity(db)
                         if db.execute("SELECT 1 FROM packs WHERE enabled=0 LIMIT 1").fetchone():
                             raise ValueError(
                                 "Re-enable all constituents before exporting an index."
@@ -1322,7 +1323,10 @@ class KnowledgeLibrary:
                         staged.unlink(missing_ok=True)
                         raise InterruptedError("Download cancelled.") from None
                     raise
-                title = self.import_pack(staged, progress, _consume=True)
+                title = self.import_pack(
+                    staged, progress, _consume=True,
+                    _checksum_verified=release.get("sqlite_verified") is True,
+                )
         if not _dependency:
             self.ensure_dependencies(progress, stopped=stopped)
         return title

@@ -35,7 +35,7 @@ Retrieval uses SQLite FTS5/BM25, phrase and identifier matching, and filename/se
 **Model-Assisted Document Indexing** in App settings optionally allows the LLM to help process documents for better info retrieval. Very slow and depends on your model speed. Modest quality improvement. Recommended for t/s greater than 80.
 
 # TO-DO
-- More advanced agentic mode with more tools, web searching, etc
+- More advanced agentic mode
 - Make features list
 - Add Qwen Flash Next when llama-server gains moe-stream support
 

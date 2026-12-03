@@ -205,8 +205,13 @@ window.lopaca-main, .transcript-scroll, .transcript {
 .workspace-list row.active-chat:hover, .workspace-list row:selected:hover {
     background-color: alpha(@theme_fg_color,0.18);
 }
+@keyframes chat-activity-pulse {
+    from { background-color: alpha(@theme_selected_bg_color,0.22); }
+    to { background-color: alpha(@theme_selected_bg_color,0.52); }
+}
 .workspace-list row.unseen-activity:not(.active-chat):not(:selected) {
     background-color: alpha(@theme_selected_bg_color,0.4);
+    animation: chat-activity-pulse 900ms ease-in-out infinite alternate;
 }
 .chat-row {
     padding: 1px 2px 1px 10px;

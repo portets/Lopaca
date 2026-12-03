@@ -243,6 +243,11 @@ def check_index(db):
             raise ValueError(f"Unsupported {table} storage layout.")
 
 
+def verify_index_integrity(db):
+    if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+        raise ValueError("Invalid indexed pack.")
+
+
 def installed_issues(folder):
     issues = []
     for path in sorted(Path(folder).glob("*.sqlite")):
@@ -287,6 +292,8 @@ def validate_catalog(data):
             raise ValueError("Unsupported catalog download URL.")
         if not isinstance(row.get("hidden", False), bool):
             raise ValueError("Invalid hidden-pack flag.")
+        if not isinstance(row.get("sqlite_verified", False), bool):
+            raise ValueError("Invalid SQLite verification flag.")
         dependencies = row.get("requires", [])
         if not isinstance(dependencies, list) or any(
             not isinstance(key, str) or not key or key == row["pack_id"] for key in dependencies
