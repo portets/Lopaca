@@ -19,8 +19,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-import trained_classifiers
-from agentic import (
+import lopaca_trained_classifiers
+from lopaca_agentic import (
     CODING_INSTRUCTION,
     LEGACY_FILE_WRITE_INSTRUCTION,
     PROJECT_WRITE_INSTRUCTION,
@@ -34,17 +34,17 @@ from agentic import (
     workspace_command,
     write_file,
 )
-from embeddings import RecallEmbeddings
-from history import HistoryIndex
-from images import (
+from lopaca_embeddings import RecallEmbeddings
+from lopaca_history import HistoryIndex
+from lopaca_images import (
     image_file_extensions,
     image_mime_type,
     pdf_page_reference,
     pdf_renderer_available,
     web_image_filename,
 )
-from knowledge import KnowledgeStore
-from llama_client import (
+from lopaca_knowledge import KnowledgeStore
+from lopaca_llama_client import (
     TOOL_LIMIT_ERROR,
     LlamaClient,
     auto_thinking_options,
@@ -52,7 +52,7 @@ from llama_client import (
     recent_messages,
     thinking_parameters,
 )
-from memory import (
+from lopaca_memory import (
     MEMORY_INSTRUCTION,
     edit_memories,
     memory_context,
@@ -60,16 +60,16 @@ from memory import (
     recall_memories,
     view_memories,
 )
-from model_server import ModelServer, model_parameter_overrides, no_thinking_sampling
-from optional_features import (
+from lopaca_model_server import ModelServer, model_parameter_overrides, no_thinking_sampling
+from lopaca_optional_features import (
     activate_optional_packages,
     install_optional_features,
     launch_with_optional_python,
     optional_features_ready,
     optional_python,
 )
-from packs import load_catalog, optional_numpy, pack_update_available
-from rag import (
+from lopaca_packs import load_catalog, optional_numpy, pack_update_available
+from lopaca_rag import (
     DocumentIndexer,
     MissingDocumentLibraryError,
     format_document_context,
@@ -77,7 +77,7 @@ from rag import (
     read_document,
     retrieve,
 )
-from server_builds import (
+from lopaca_server_builds import (
     cached_server_config,
     custom_asset_info,
     default_model_configs,
@@ -105,7 +105,7 @@ from server_builds import (
     vision_path,
     vision_update_key,
 )
-from settings import (
+from lopaca_settings import (
     APP_DIR,
     CHAT_SETTING_DEFAULTS,
     EMBEDDING_DOWNLOAD,
@@ -116,8 +116,8 @@ from settings import (
     ModelDownload,
     Settings,
 )
-from storage import ChatStore, MemoryStore
-from web import (
+from lopaca_storage import ChatStore, MemoryStore
+from lopaca_web import (
     check_download_space,
     fetch_web_image,
     is_disk_space_error,
@@ -3192,14 +3192,16 @@ class ChatController:
         self.view.dispatch(self.finish_response, "", "", None)
 
     def _select_auto_thinking(self, query, history, options, embeddings):
-        eligible = embeddings is not None and trained_classifiers.eligible_thinking_prompt(query)
+        eligible = embeddings is not None and lopaca_trained_classifiers.eligible_thinking_prompt(
+            query
+        )
         if eligible and not self.stop_requested:
             with suppress(Exception):
                 vector = embeddings.thinking_vector(query)
                 if (
                     vector is not None
                     and not self.stop_requested
-                    and (choice := trained_classifiers.classify_thinking(vector))
+                    and (choice := lopaca_trained_classifiers.classify_thinking(vector))
                 ):
                     self.client.last_auto_choice = choice
                     return thinking_parameters(options[choice]), "embedding"
@@ -3788,7 +3790,7 @@ class ChatController:
 def main():
     with suppress(OSError):
         launch_with_optional_python(APP_DIR)
-    from ui import Lopaca
+    from lopaca_ui import Lopaca
 
     Lopaca(ChatController(Settings())).run(None)
 

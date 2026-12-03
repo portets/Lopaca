@@ -15,9 +15,9 @@ from shutil import which
 from tarfile import TarError
 from tempfile import TemporaryDirectory
 
-from rag import _OPTIONAL_COMPRESSION_LIBRARIES, DOCUMENT_LIBRARIES
-from server_builds import _extract, _server_arch
-from web import download_verified_file
+from lopaca_rag import _OPTIONAL_COMPRESSION_LIBRARIES, DOCUMENT_LIBRARIES
+from lopaca_server_builds import _extract, _server_arch
+from lopaca_web import download_verified_file
 
 _UV_VERSION = "0.10.12"
 _UV_ASSETS = {

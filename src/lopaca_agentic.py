@@ -27,7 +27,7 @@ from threading import Lock
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from images import (
+from lopaca_images import (
     NATIVE_IMAGE_MIMES,
     image_mime_type,
     image_to_png,
@@ -35,12 +35,12 @@ from images import (
     pdf_page_reference,
     read_image,
 )
-from project_libraries import (
+from lopaca_project_libraries import (
     PROJECT_LIBRARY_LANGUAGES,
     MissingProjectToolError,
     install_project_libraries,
 )
-from rag import (
+from lopaca_rag import (
     ARCHIVE_SUFFIXES,
     PDF_SIZE_LIMIT,
     MissingDocumentDependencyError,
@@ -1255,7 +1255,7 @@ class ChatFiles:
             import sqlite3
             from contextlib import closing
 
-            from storage import ChatStore
+            from lopaca_storage import ChatStore
 
             if path != "history/transcript.txt" and not re.fullmatch(
                 r"history/message-[1-9][0-9]*\.txt", path
@@ -1292,7 +1292,7 @@ class ChatFiles:
                 result["role"] = role
             return result
         if path.startswith("knowledge/"):
-            from knowledge import KnowledgeStore
+            from lopaca_knowledge import KnowledgeStore
 
             return KnowledgeStore().read_file(path, start_line, line_count)
         result = self.roots[root].read_file(relative, start_line, line_count)
@@ -1307,7 +1307,7 @@ class ChatFiles:
         if not isinstance(query, str) or len(query) > 128:
             raise ValueError("Use a query of at most 128 characters.")
         if pattern.startswith("knowledge/"):
-            from knowledge import KnowledgeStore
+            from lopaca_knowledge import KnowledgeStore
 
             return KnowledgeStore().search_files(query, pattern, case_sensitive)
         root, separator, relative = pattern.partition("/")
@@ -1334,7 +1334,7 @@ class ChatFiles:
                 truncated = True
                 break
         if fallback_to_knowledge and pattern == "**/*" and query and len(matches) < 20:
-            from knowledge import KnowledgeStore
+            from lopaca_knowledge import KnowledgeStore
 
             result = KnowledgeStore().search_files(query, "knowledge/**", case_sensitive)
             matches.extend(result["matches"])
@@ -1956,7 +1956,7 @@ def _run_in_terminal(args, cwd, *, on_error=None, stopped=None):
             "import sys\n"
             "from pathlib import Path\n"
             f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
-            "from agentic import _terminal_command\n"
+            "from lopaca_agentic import _terminal_command\n"
             f"_terminal_command(Path({str(result)!r}), {list(args)!r}, {str(cwd)!r})\n",
             encoding="utf-8",
         )

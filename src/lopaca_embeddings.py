@@ -20,13 +20,13 @@ from http.client import HTTPConnection, HTTPException
 from itertools import batched
 from pathlib import Path
 
-import trained_classifiers
-from knowledge import passage_evidence
-from model_server import ModelServer
-from packs import VECTOR_DIMENSIONS, optional_numpy
-from rag import _literal_score, _literal_terms, _query_literals
-from server_builds import embedding_launch_parameters
-from settings import EMBEDDING_QUERY_INSTRUCTION
+import lopaca_trained_classifiers
+from lopaca_knowledge import passage_evidence
+from lopaca_model_server import ModelServer
+from lopaca_packs import VECTOR_DIMENSIONS, optional_numpy
+from lopaca_rag import _literal_score, _literal_terms, _query_literals
+from lopaca_server_builds import embedding_launch_parameters
+from lopaca_settings import EMBEDDING_QUERY_INSTRUCTION
 
 _QUERY = f"Instruct: {EMBEDDING_QUERY_INSTRUCTION}\nQuery: "
 _THINKING_TIMEOUT = 0.3
@@ -178,11 +178,13 @@ class _EmbeddingSession:
         if (
             self.ready
             and self.classifier_ready
-            and trained_classifiers.eligible_knowledge_prompt(query)
+            and lopaca_trained_classifiers.eligible_knowledge_prompt(query)
         ):
             with suppress(Exception):
                 vector = self.query_vector(query)
-                return vector is not None and trained_classifiers.skip_knowledge(vector, query)
+                return vector is not None and lopaca_trained_classifiers.skip_knowledge(
+                    vector, query
+                )
         return False
 
     def start(self):
@@ -332,7 +334,7 @@ class _EmbeddingSession:
 
     @staticmethod
     def _supports_classifiers(digest, args):
-        if EMBEDDING_QUERY_INSTRUCTION != trained_classifiers.QUERY_INSTRUCTION:
+        if EMBEDDING_QUERY_INSTRUCTION != lopaca_trained_classifiers.QUERY_INSTRUCTION:
             return False
         for index, arg in enumerate(args):
             flag, equals, value = arg.partition("=")
@@ -342,7 +344,7 @@ class _EmbeddingSession:
                 pooling = [value] if equals else args[index + 1 : index + 2]
                 if pooling != ["last"]:
                     return False
-        return digest == trained_classifiers.MODEL_SHA256
+        return digest == lopaca_trained_classifiers.MODEL_SHA256
 
     def _request(self, endpoint, payload=None, *, timeout):
         if self._stopped.is_set():

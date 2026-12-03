@@ -19,7 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 
-from settings import (
+from lopaca_settings import (
     EMBEDDING_DOWNLOAD,
     MODEL_DOWNLOADS,
     MODEL_FREE_VRAM_DISCOUNT_GIB,
@@ -29,7 +29,7 @@ from settings import (
     VISION_DOWNLOADS,
     ModelDownload,
 )
-from web import (
+from lopaca_web import (
     DownloadChecksumError,
     DownloadDiskSpaceError,
     check_download_space,

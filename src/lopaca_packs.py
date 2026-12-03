@@ -15,8 +15,8 @@ from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 
-from settings import APP_DIR, EMBEDDING_DOWNLOAD
-from web import KNOWLEDGE_PACK_URL_PREFIX, download_verified_file, fetch_knowledge_catalog
+from lopaca_settings import APP_DIR, EMBEDDING_DOWNLOAD
+from lopaca_web import KNOWLEDGE_PACK_URL_PREFIX, download_verified_file, fetch_knowledge_catalog
 
 APP_VERSION = "0.1.0"
 INDEX_FORMAT = 1

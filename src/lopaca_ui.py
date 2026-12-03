@@ -1,4 +1,4 @@
-"""GTK/libadwaita presentation layer. Application behavior lives in main.py."""
+"""GTK/libadwaita presentation layer. Application behavior lives in lopaca_main.py."""
 
 import re
 import threading
@@ -11,9 +11,9 @@ from typing import ClassVar
 
 import gi
 
-from agentic import DocumentFiles, get_clock_format
-from images import image_mime_type
-from markdown_ui import (
+from lopaca_agentic import DocumentFiles, get_clock_format
+from lopaca_images import image_mime_type
+from lopaca_markdown_ui import (
     CODE_BLOCK_PATTERN,
     MarkdownText,
     ReplyImages,
@@ -23,14 +23,14 @@ from markdown_ui import (
     plain_prose_span,
     text_copy_button,
 )
-from model_server import (
+from lopaca_model_server import (
     DOWNLOADING_MODEL,
     SAMPLING_FIELDS,
     SERVER_FIELD_CHOICES,
     SERVER_FIELDS,
     server_parameters,
 )
-from server_builds import (
+from lopaca_server_builds import (
     BACKEND_LABELS,
     cached_server_config,
     embedding_launch_parameters,
@@ -43,7 +43,7 @@ from server_builds import (
     vision_path,
     vision_update_key,
 )
-from settings import (
+from lopaca_settings import (
     CHAT_SORT_OPTIONS,
     CONVERSATION_STYLE_OPTIONS,
     EMBEDDING_DOWNLOAD,
@@ -4719,7 +4719,7 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _populate_knowledge_packs(self, dialog, group):
         group.set_description("Download and manage knowledge packs.")
-        from packs import compatibility_error, pack_update_available
+        from lopaca_packs import compatibility_error, pack_update_available
 
         catalog = self.controller.knowledge_catalog
         rows = []

@@ -28,8 +28,8 @@ from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from warnings import catch_warnings, filterwarnings
 
-from images import IMAGE_SIZE_LIMIT, supported_image_mimes
-from settings import APP_DIR
+from lopaca_images import IMAGE_SIZE_LIMIT, supported_image_mimes
+from lopaca_settings import APP_DIR
 
 KNOWLEDGE_PACK_URL_PREFIX = "https://huggingface.co/datasets/"
 KNOWLEDGE_CATALOG_URL = (
@@ -266,7 +266,7 @@ def _download_xet(url, path, size, sha256, stopped, on_progress):
     if not (file := _huggingface_file(url)):
         return False
     # The optional installer can finish in this session before the app itself is restarted.
-    from optional_features import optional_python
+    from lopaca_optional_features import optional_python
 
     if not (python := optional_python(APP_DIR)):
         if not all(find_spec(name) for name in ("hf_xet", "huggingface_hub")):
@@ -632,7 +632,7 @@ class WebSearch:
         return result
 
     def _remember_passage_aliases(self, passages, query):
-        from rag import _query_literals
+        from lopaca_rag import _query_literals
 
         requested = _query_literals(query)
         identifiers = set(_LINK_IDENTIFIER.findall(query.casefold())) & requested
@@ -779,7 +779,7 @@ class WebSearch:
         return {**result, field: links} if links else result
 
     def _search_evidence(self, results, query, focus, sites, *, recover_scope=True):
-        from rag import _query_literals
+        from lopaca_rag import _query_literals
 
         missed_sites, prior_topic = (), ""
         if recover_scope and not sites and self.missed_scope:
@@ -894,7 +894,7 @@ class WebSearch:
         self.page_access[requested_url] = self.page_access[url] = "reachable"
 
     def _rank_pages(self, pages, query):
-        from rag import rank_page_passages
+        from lopaca_rag import rank_page_passages
 
         if not pages:
             return []
@@ -1208,7 +1208,7 @@ def _page_links(tree, url):
 
 
 def _related_pages(pages, query, *, external_sites=(), targeted=False):
-    from rag import _query_literals
+    from lopaca_rag import _query_literals
 
     terms = _query_literals(query)
     phrase = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
@@ -1289,7 +1289,7 @@ def _linked_section(chunks, url, anchors):
 
 
 def _web_chunks(text, query, budget=2000):
-    from rag import _chunks, _terms
+    from lopaca_rag import _chunks, _terms
 
     chunks = list(_chunks(text, "page.md", min(_FOCUSED_CHUNK_CHARS if query else 600, budget), 80))
     if not query or set(_terms(query)) & {"bibliography", "citations", "footnotes", "references"}:
@@ -1327,7 +1327,7 @@ def _format_web_passage(lines, section, first, last, body):
 
 
 def _page_excerpt(url, text, anchors, query, *, budget, vector_rank, stopped):
-    from rag import _query_literals, rank_page_passages
+    from lopaca_rag import _query_literals, rank_page_passages
 
     terms = _query_literals(query)
     chunks = _web_chunks(text, query, budget)
@@ -1373,7 +1373,7 @@ def _snippet(text, limit):
 
 
 def _search_queries(query, scope, focus):
-    from rag import _terms
+    from lopaca_rag import _terms
 
     yield query
     terms = _terms(scope)
@@ -1404,7 +1404,7 @@ def _search_queries(query, scope, focus):
 
 
 def _relaxed_search_query(scope, sites, question):
-    from rag import _terms
+    from lopaca_rag import _terms
 
     terms = _terms(scope)
     supplied = set(_terms(question))
@@ -1443,7 +1443,7 @@ def _search_image_link(url, sites=()):
 
 
 def _search_candidates(found, sites, query="", focus="", *, news=False):
-    from rag import _query_literals
+    from lopaca_rag import _query_literals
 
     results, seen = [], set()
     for item in found:
@@ -1502,7 +1502,7 @@ def _matches_sites(host, sites):
 
 def _alternate_links(passages, related_links, candidates, query, sites):
     """Offer alternate leads without claiming they support the answer."""
-    from rag import _query_literals
+    from lopaca_rag import _query_literals
 
     terms = _query_literals(query)
     used = {

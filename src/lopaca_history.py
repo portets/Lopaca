@@ -9,7 +9,7 @@ import threading
 from contextlib import closing
 from dataclasses import replace
 
-from rag import (
+from lopaca_rag import (
     _chunks,
     _connect_index,
     _create_chunks,

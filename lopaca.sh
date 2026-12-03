@@ -49,8 +49,8 @@ PY
     exit 1
 fi
 
-main="$SCRIPT_DIR/main.py"
+main="$SCRIPT_DIR/lopaca_main.py"
 if [[ ! -f "$main" ]]; then
-    main="$SCRIPT_DIR/src/main.py"
+    main="$SCRIPT_DIR/src/lopaca_main.py"
 fi
 exec python3 "$main" "$@"

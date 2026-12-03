@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager, nullcontext, suppress
 from functools import wraps
 from pathlib import Path
 
-from packs import (
+from lopaca_packs import (
     check_index,
     compatibility_error,
     download_pack,
@@ -29,8 +29,8 @@ from packs import (
     search_pack_vectors,
     verify_index_integrity,
 )
-from packs import read_manifest as index_manifest
-from rag import (
+from lopaca_packs import read_manifest as index_manifest
+from lopaca_rag import (
     _add_rank_votes,
     _coherent_results,
     _connect_index,
@@ -45,7 +45,7 @@ from rag import (
     format_context,
     numbered_excerpt,
 )
-from settings import APP_DIR, Settings
+from lopaca_settings import APP_DIR, Settings
 
 
 def _lock_path(path):

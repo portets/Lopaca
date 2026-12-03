@@ -16,7 +16,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from xml.etree import ElementTree as ET
 
-from settings import APP_DIR
+from lopaca_settings import APP_DIR
 
 _PYTHON = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:==[A-Za-z0-9][A-Za-z0-9_.!+-]*)?")
 _NPM = re.compile(r"(?:@[a-z0-9][a-z0-9_.-]*/)?[a-z0-9][a-z0-9_.-]*(?:@[\w.+-]+)?")

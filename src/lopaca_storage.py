@@ -10,8 +10,8 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from images import NATIVE_IMAGE_MIMES, image_mime_type, image_to_png, read_image
-from settings import CHAT_SORT_OPTIONS, CHATS_DIR, CONVERSATION_STYLE_OPTIONS, Settings
+from lopaca_images import NATIVE_IMAGE_MIMES, image_mime_type, image_to_png, read_image
+from lopaca_settings import CHAT_SORT_OPTIONS, CHATS_DIR, CONVERSATION_STYLE_OPTIONS, Settings
 
 
 def _read_json_object(path):

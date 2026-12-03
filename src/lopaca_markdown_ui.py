@@ -9,8 +9,8 @@ from urllib.parse import unquote, urlsplit
 
 import gi
 
-from images import decode_image, fit_image_size, image_mime_type, web_image_filename
-from web import fetch_web_image, is_web_image_url
+from lopaca_images import decode_image, fit_image_size, image_mime_type, web_image_filename
+from lopaca_web import fetch_web_image, is_web_image_url
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")

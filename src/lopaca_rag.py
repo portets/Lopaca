@@ -33,7 +33,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from images import pdf_renderer_available
+from lopaca_images import pdf_renderer_available
 
 QUERY_EXPANSION_INSTRUCTION = (
     "Return up to six comma-separated search terms or short phrases for the current question: "
@@ -1890,7 +1890,7 @@ def _rank(
 
 def rank_page_passages(query, pages, *, vector_rank=None, stopped=lambda: False):
     """Rank cleaned webpages together using the in-memory document index."""
-    from settings import Settings
+    from lopaca_settings import Settings
 
     if stopped():
         raise InterruptedError("Web request interrupted.")

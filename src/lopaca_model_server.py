@@ -17,7 +17,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from settings import (
+from lopaca_settings import (
     APP_DIR,
     MODEL_DOWNLOADS,
     MODEL_NO_THINKING_SAMPLING_DEFAULTS,
@@ -26,7 +26,7 @@ from settings import (
     SERVER_LAUNCH_DEFAULTS,
     SERVER_SAMPLING_DEFAULTS,
 )
-from web import is_disk_space_error
+from lopaca_web import is_disk_space_error
 
 DOWNLOADING_MODEL = "Downloading model"
 _GPU_LAYERS = re.compile(r"\boffloaded (\d+)/\d+ layers to GPU\b")

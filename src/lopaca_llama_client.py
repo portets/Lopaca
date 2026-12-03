@@ -15,7 +15,7 @@ from http.client import HTTPException
 from itertools import accumulate
 from pathlib import Path
 
-from agentic import (
+from lopaca_agentic import (
     FILE_TOOLS,
     PROJECT_WRITE_TOOL_NAMES,
     PROJECT_WRITE_TOOLS,
@@ -26,9 +26,9 @@ from agentic import (
     ChatFiles,
     handle_tool_call,
 )
-from images import MissingPdfRendererError, pdf_page_reference
-from memory import VIEW_MEMORIES_TOOL, _fence_after, excessive_hidden_reply, memory_review
-from rag import (
+from lopaca_images import MissingPdfRendererError, pdf_page_reference
+from lopaca_memory import VIEW_MEMORIES_TOOL, _fence_after, excessive_hidden_reply, memory_review
+from lopaca_rag import (
     DOCUMENT_QUESTIONS_INSTRUCTION,
     QUERY_EXPANSION_GRAMMAR,
     QUERY_EXPANSION_INSTRUCTION,
@@ -36,8 +36,8 @@ from rag import (
     document_grammar,
     parse_document_questions,
 )
-from settings import APP_DIR
-from web import WebSearch, web_search_available
+from lopaca_settings import APP_DIR
+from lopaca_web import WebSearch, web_search_available
 
 _MALFORMED_TOOL_NOTE = "*Model made a malformed tool call.*"
 TOOL_LIMIT_ERROR = "The tool-call limit was reached before the model finished its answer."

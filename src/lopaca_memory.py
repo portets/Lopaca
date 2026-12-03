@@ -4,7 +4,7 @@ import json
 import re
 from urllib.error import HTTPError
 
-from rag import retrieve_memories
+from lopaca_rag import retrieve_memories
 
 _MEMORY_CAPTURE_GUIDANCE = (
     " Personal memories include the user's real activities and projects, not only identity "
