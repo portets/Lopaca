@@ -90,6 +90,11 @@ SEARCH_WEB_TOOL = _tool(
     {
         "query": {"type": "string", "description": "Search terms. With url, use as a fallback."},
         "url": {"type": "string", "description": "Public web page to read first, if known."},
+        "kind": {
+            "type": "string", "enum": ["web", "images", "news"],
+            "description": "Search category. Default web. Use images for requested pictures, "
+            "and news for recent reporting. Use query with either.",
+        },
         "focus": {
             "type": "string",
             "description": "Detail to find. Include it when opening a page for a specific fact.",

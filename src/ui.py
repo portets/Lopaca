@@ -339,6 +339,23 @@ window.lopaca-main, .transcript-scroll, .transcript {
 .markdown-image picture {
     border-radius: inherit;
 }
+.markdown-image-save {
+    opacity: 0;
+    margin: 4px 5px 4px 4px;
+    padding: 5px;
+    border-radius: 6px;
+    min-width: 0;
+    min-height: 0;
+    color: @window_fg_color;
+    background-color: alpha(@window_bg_color, 0.86);
+}
+.markdown-image-overlay:hover > .markdown-image-save,
+.markdown-image-save:focus-visible {
+    opacity: 1;
+}
+.markdown-image-save:hover {
+    background-color: alpha(mix(@window_bg_color, @window_fg_color, 0.16), 0.94);
+}
 .assistant-message {
     background-color: alpha(@theme_fg_color,0.045);
 }
@@ -2574,7 +2591,11 @@ class ChatWindow(Adw.ApplicationWindow):
         return picture
 
     def _reply_images(self, chat_id):
-        return ReplyImages(DocumentFiles(self.controller.store.documents(chat_id)))
+        return ReplyImages(
+            DocumentFiles(self.controller.store.documents(chat_id)),
+            lambda url: self.controller.save_web_image(url, chat_id),
+            saves=self.controller.web_image_saves.setdefault(chat_id, {}),
+        )
 
     def _create_thinking_widget(self, wrapper, text, completed):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)

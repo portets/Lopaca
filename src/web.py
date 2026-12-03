@@ -54,6 +54,7 @@ _PAGE_IMPORT_LOCK = Lock()
 _SEARCH_READ_TIMEOUT = 3
 _SEARCH_PAGE_LIMIT = 3
 _SEARCH_BACKENDS = "duckduckgo,brave,yahoo"
+_NEWS_BACKENDS = "duckduckgo,bing,yahoo"
 _SEARCH_FALLBACK = "yahoo"
 _FOCUSED_CHUNK_CHARS = 360
 _SITE_FILTER = re.compile(r"(?:^|\s)site:([a-zA-Z0-9.-]+)(?=\s|$)", re.IGNORECASE)
@@ -418,6 +419,16 @@ def fetch_web_image(url):
     return mimes.get(headers.get_content_type()), data
 
 
+def _probe_image(url, stopped):
+    with suppress(OSError, ValueError):
+        _, _, sample = _download_public(
+            url, _HEADERS["Accept"], supported_image_mimes(), IMAGE_SIZE_LIMIT,
+            standard_ports=True, sample=True, stopped=stopped,
+        )
+        return bool(sample)
+    return False
+
+
 def _download_public(
     url, accept, formats, size_limit, *, standard_ports=False, sample=False,
     timeout=_DOWNLOAD_TIMEOUT, stopped=lambda: False, sites=(),
@@ -515,6 +526,7 @@ class WebSearch:
         self.vector_rank = partial(vector_rank, cache={}) if vector_rank else None
         self.user_question = user_question[:450]
         self.titles = {}
+        self.news_metadata = {}
         self.pages = {}
         self.read_excerpts = {}
         self.page_access = {}
@@ -531,14 +543,22 @@ class WebSearch:
     def _result_budget(self):
         return min(3200, self.byte_budget * 3 // 4, self.bytes_left) - 96
 
-    def __call__(self, query="", url="", focus="", links_only=False):
+    def __call__(self, query="", url="", focus="", links_only=False, kind="web"):
         if not all(isinstance(value, str) for value in (query, url, focus)):
             raise ValueError("Supply a search query, URL, or page focus as text.")
+        if kind not in ("web", "images", "news"):
+            raise ValueError("Choose web, images, or news for the search kind.")
         if not isinstance(links_only, bool):
             raise ValueError("Set links_only to true or false.")
         query, url, focus = query.strip(), url.strip(), focus.strip()
         if not (query or url):
             raise ValueError("Supply a search query or one URL.")
+        if kind != "web" and (not query or url):
+            raise ValueError("Use query for image and news searches. Use web to open a URL.")
+        if kind == "images" and links_only:
+            raise ValueError("Image searches already return image and source links.")
+        if len(query) > 300:
+            raise ValueError("Use a search query of at most 300 characters.")
         if links_only and not query:
             raise ValueError("Use links_only with a search query.")
         if url and not links_only and not focus:
@@ -553,7 +573,11 @@ class WebSearch:
             )
         self.calls_left -= 1
         try:
-            if url and not links_only:
+            if kind == "images":
+                result = self._search_images(query)
+            elif kind == "news":
+                result = self._search(query, focus, links_only, news=True)
+            elif url and not links_only:
                 try:
                     result = self._read(url, focus)
                 except (OSError, ValueError):
@@ -582,18 +606,18 @@ class WebSearch:
             result["research_status"] = _WEB_FINISH
         return result
 
-    def _search(self, query, focus, links_only):
+    def _search(self, query, focus, links_only, *, news=False):
         from ddgs import DDGS
         from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
-        if len(query) > 300:
-            raise ValueError("Use a search query of at most 300 characters.")
         engine = DDGS(timeout=4)
+        search = engine.news if news else engine.text
+        backends = _NEWS_BACKENDS if news else _SEARCH_BACKENDS
         sites = tuple(site.lower().removeprefix("www.") for site in _SITE_FILTER.findall(query))
         scope = _SITE_FILTER.sub(" ", query).strip()
         variants = iter(_search_queries(query, scope, focus))
-        attempts = [(next(variants), _SEARCH_BACKENDS), (query, _SEARCH_FALLBACK)]
-        attempts.extend((variant, _SEARCH_BACKENDS) for variant in variants)
+        attempts = [(next(variants), backends), (query, _SEARCH_FALLBACK)]
+        attempts.extend((variant, backends) for variant in variants)
         results, seen, failed = [], set(), set()
         for index, (variant, backend) in enumerate(attempts):
             if self.stopped():
@@ -601,7 +625,7 @@ class WebSearch:
             if index > 1 and results:
                 break
             try:
-                found = engine.text(variant, backend=backend, max_results=8)
+                found = search(variant, backend=backend, max_results=8)
             except (RatelimitException, TimeoutException):
                 failed.add("provider_unavailable")
                 continue
@@ -609,7 +633,11 @@ class WebSearch:
                 # DDGS also uses this exception when every backend returns nothing.
                 failed.add("no_usable_results")
                 continue
-            candidates = _search_candidates(found, sites, scope, focus)
+            if news:
+                found = [
+                    {**item, "href": item.get("url") or item.get("href", "")} for item in found
+                ]
+            candidates = _search_candidates(found, sites, scope, focus, news=news)
             if not candidates:
                 failed.add("no_results_in_scope" if found and sites else "no_usable_results")
                 continue
@@ -617,14 +645,20 @@ class WebSearch:
             for result in fresh:
                 url = result["url"]
                 self.titles[url] = result["title"]
+                if news:
+                    self.news_metadata[url] = {
+                        key: result[key] for key in ("listed_date", "publisher") if key in result
+                    }
                 seen.add(url)
             results.extend(fresh)
             if links_only:
                 break
-            if fresh and (evidence := self._search_evidence(fresh, scope, focus, sites)):
+            if fresh and (evidence := self._search_evidence(
+                fresh, scope, focus, sites, recover_scope=not news,
+            )):
                 return evidence
         if not results:
-            if sites and not links_only:
+            if sites and not links_only and not news:
                 self.missed_scope = (sites, scope)
             if "no_results_in_scope" in failed:
                 return {
@@ -643,20 +677,61 @@ class WebSearch:
             return {"error": "Search results could not fit in the remaining web context."}
         return result
 
-    def _with_links(self, result, leads, *, limit):
+    def _search_images(self, query):
+        from ddgs import DDGS
+        from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
+
+        sites = tuple(site.lower().removeprefix("www.") for site in _SITE_FILTER.findall(query))
+        try:
+            found = DDGS(timeout=4).images(
+                query, safesearch="moderate", backend="duckduckgo,bing", max_results=8,
+            )
+        except (RatelimitException, TimeoutException):
+            return {"error": "The image search providers timed out or rate-limited the request."}
+        except DDGSException:
+            found = []
+        candidates = {}
+        for item in found:
+            image, source = item.get("image"), item.get("url")
+            if not (_search_image_link(image) and _search_image_link(source, sites)):
+                continue
+            candidates.setdefault(image, {
+                "title": _snippet(item.get("title") or "", 160) or "Image",
+                "image_url": image,
+                "source_url": source,
+            })
+        pending = {
+            _PAGE_CHECKS.submit(_probe_image, url, self.stopped): item
+            for url, item in islice(candidates.items(), 5)
+        }
+        done, unfinished = wait(pending, timeout=_PAGE_CHECK_TIMEOUT + 0.25)
+        for future in unfinished:
+            future.cancel()
+        available = (
+            item for future, item in pending.items() if future in done and future.result()
+        )
+        result = self._with_links(
+            {"note": "Embed selected image_url values as Markdown images. Cite each source_url."},
+            available, limit=3, field="images",
+        )
+        if "images" not in result:
+            return {"error": "No reachable image results fit this search."}
+        return result
+
+    def _with_links(self, result, leads, *, limit, field="links"):
         links = []
         for lead in leads:
-            if _result_size({**result, "links": [*links, lead]}) <= self._result_budget():
+            if _result_size({**result, field: [*links, lead]}) <= self._result_budget():
                 links.append(lead)
             if len(links) == limit:
                 break
-        return {**result, "links": links} if links else result
+        return {**result, field: links} if links else result
 
-    def _search_evidence(self, results, query, focus, sites):
+    def _search_evidence(self, results, query, focus, sites, *, recover_scope=True):
         from rag import _query_literals
 
         missed_sites, prior_topic = (), ""
-        if not sites and self.missed_scope:
+        if recover_scope and not sites and self.missed_scope:
             prior_sites, prior_query = self.missed_scope
             before, after = _query_literals(prior_query), _query_literals(query)
             if len(before & after) >= max(2, min(len(before), len(after)) // 2):
@@ -749,6 +824,8 @@ class WebSearch:
                 page = self.pages[url]
                 resolved_url = page[0]["url"]
                 if _matches_sites(urlsplit(resolved_url).hostname, sites):
+                    if news := self.news_metadata.get(url):
+                        page = ({**page[0], **news}, *page[1:])
                     pages[resolved_url] = page
         return pages
 
@@ -1267,7 +1344,23 @@ def _search_queries(query, scope, focus):
             yield compact
 
 
-def _search_candidates(found, sites, query="", focus=""):
+def _search_image_link(url, sites=()):
+    if not isinstance(url, str) or len(url) > 600 or re.search(r"[\s<>]", url):
+        return False
+    with suppress(ValueError):
+        parts = urlsplit(url)
+        if (
+            parts.scheme in {"http", "https"} and parts.hostname and parts.username is None
+            and _matches_sites(parts.hostname, sites)
+            and parts.port in (None, 443 if parts.scheme == "https" else 80)
+        ):
+            with suppress(ValueError):
+                return _public_address(parts.hostname)
+            return "." in parts.hostname
+    return False
+
+
+def _search_candidates(found, sites, query="", focus="", *, news=False):
     from rag import _query_literals
 
     results, seen = [], set()
@@ -1293,7 +1386,14 @@ def _search_candidates(found, sites, query="", focus=""):
             if url in seen or not title or len(url) > 600:
                 continue
             seen.add(url)
-            results.append({"title": title, "url": url, "snippet": snippet})
+            result = {"title": title, "url": url, "snippet": snippet}
+            if news:
+                if publisher := _snippet(item.get("source") or "", 120):
+                    result["publisher"] = publisher
+                if isinstance(published := item.get("date"), str):
+                    with suppress(ValueError):
+                        result["listed_date"] = date.fromisoformat(published[:10]).isoformat()
+            results.append(result)
     topic = _query_literals(query)
     details = _query_literals(focus) - topic
     identifiers = {term for term in topic | details if any(char.isdigit() for char in term)}

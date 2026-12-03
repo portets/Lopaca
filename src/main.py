@@ -15,6 +15,7 @@ from contextlib import suppress
 from dataclasses import replace
 from http.client import HTTPException
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import trained_classifiers
@@ -34,7 +35,13 @@ from agentic import (
 )
 from embeddings import RecallEmbeddings
 from history import HistoryIndex
-from images import image_mime_type, pdf_page_reference, pdf_renderer_available
+from images import (
+    image_file_extensions,
+    image_mime_type,
+    pdf_page_reference,
+    pdf_renderer_available,
+    web_image_filename,
+)
 from knowledge import KnowledgeStore
 from llama_client import (
     TOOL_LIMIT_ERROR,
@@ -101,7 +108,7 @@ from settings import (
     Settings,
 )
 from storage import ChatStore, MemoryStore
-from web import check_download_space, is_disk_space_error, web_search_available
+from web import check_download_space, fetch_web_image, is_disk_space_error, web_search_available
 
 CUSTOM_MODEL_FILE_KINDS = ("executable", "model", "mmproj")
 
@@ -232,6 +239,7 @@ class ChatController:
         self._chat_speeds = {}
         self._drafts = {}
         self._document_imports = {}
+        self.web_image_saves = {}
         self._draft_attachments = {}
         self._thinking_levels = []
         self._disk_sizes, self._disk_total = {}, None
@@ -2193,6 +2201,7 @@ class ChatController:
             self._chat_speeds.pop(chat_id, None)
             self._drafts.pop(chat_id, None)
             self._draft_attachments.pop(chat_id, None)
+            self.web_image_saves.pop(chat_id, None)
         self._pending_messages = deque(
             item for item in self._pending_messages if item[0] not in deleted
         )
@@ -2208,21 +2217,28 @@ class ChatController:
 
     def add_documents(self, paths, chat_id=None, *, attach=False):
         chat_id = chat_id or self.chat["id"]
+        self._queue_document_import(self._add_documents, list(paths), chat_id, attach=attach)
+
+    def save_web_image(self, url, chat_id):
+        return self._queue_document_import(self._save_web_image, url, chat_id)
+
+    def _queue_document_import(self, importer, source, chat_id, *, attach=False):
         ready = Future()
         if attach:
             self._draft_attachments.setdefault(chat_id, []).append(ready)
         self._document_imports[chat_id] = (*self._document_imports.get(chat_id, ()), ready)
         self.view.set_background_activity("document_import", "Adding documents", 15)
         threading.Thread(
-            target=self._import_documents, args=(list(paths), chat_id, ready), daemon=True
+            target=self._import_documents, args=(importer, source, chat_id, ready), daemon=True
         ).start()
         if attach and chat_id == self.chat["id"]:
             self.view.update_send_button()
+        return ready
 
-    def _import_documents(self, paths, chat_id, ready):
+    def _import_documents(self, importer, source, chat_id, ready):
         copied = []
         try:
-            copied = self._add_documents(paths, chat_id)
+            copied = importer(source, chat_id)
         finally:
             ready.set_result(copied)
             self.view.dispatch(self._import_finished, chat_id, ready)
@@ -2283,8 +2299,7 @@ class ChatController:
             except OSError as exc:
                 self.view.dispatch(self.view.notify, f"Could not add documents: {exc}")
         if copied:
-            self.view.dispatch(self.view.notify, "Documents added to this chat's folder")
-            self.document_indexer.schedule(destination)
+            self._documents_added(destination)
         if missing:
             self.view.dispatch(
                 self.view._show_alert, "Document libraries required", "\n\n".join(sorted(missing))
@@ -2292,6 +2307,27 @@ class ChatController:
         if skipped:
             self.view.dispatch(self.view.show_document_warning, skipped)
         return copied
+
+    def _save_web_image(self, url, chat_id):
+        try:
+            _, data = fetch_web_image(url)
+            with TemporaryDirectory(prefix="lopaca-image-") as temp:
+                path = Path(temp) / "original"
+                path.write_bytes(data)
+                filename = web_image_filename(url, image_file_extensions(path))
+                copied = self.store.add_documents(
+                    chat_id, [(path, Path(filename))], preserve_images=True,
+                )
+        except (OSError, ValueError) as exc:
+            self.view.dispatch(self.view._show_alert, "Could not save image", str(exc))
+            return []
+        if copied:
+            self._documents_added(self.store.documents(chat_id))
+        return copied
+
+    def _documents_added(self, folder):
+        self.view.dispatch(self.view.notify, "Documents added to this chat's folder")
+        self.document_indexer.schedule(folder)
 
     def open_folder(self, chat_id, *, documents=False):
         folder = self.store.documents(chat_id) if documents else self.store.folder(chat_id)

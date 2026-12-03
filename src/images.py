@@ -7,6 +7,7 @@ from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
+from urllib.parse import unquote, urlsplit
 
 IMAGE_SIZE_LIMIT = 16 * 1024 * 1024
 _PDFIUM_LOCK = Lock()
@@ -65,8 +66,29 @@ def image_mime_type(path):
     return extensions.get(Path(name).suffix)
 
 
+def web_image_filename(url, extensions=()):
+    name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+    name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", name).strip(" .")
+    suffix = next(
+        (ext for ext in sorted(extensions, key=len, reverse=True) if name.lower().endswith(ext)),
+        None,
+    )
+    stem = name[:-len(suffix)] if suffix else Path(name).stem
+    return f"{stem[:48] or 'image'}{suffix or (extensions[0] if extensions else '')}"
+
+
 def supported_image_mimes():
     return _image_formats()[1]
+
+
+def image_file_extensions(path):
+    """Read the actual image format even when the URL has no usable extension."""
+    pixbuf, _ = _pixbuf_libraries()
+    image_format, _, _ = pixbuf.Pixbuf.get_file_info(str(path))
+    extensions = image_format.get_extensions() if image_format is not None else ()
+    if not extensions:
+        raise ValueError("The download is not a supported image.")
+    return tuple(f".{extension.lower()}" for extension in extensions)
 
 
 def read_image(stream, mime):

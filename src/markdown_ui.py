@@ -3,12 +3,13 @@
 import html
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from functools import partial
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import gi
 
-from images import decode_image, fit_image_size, image_mime_type
+from images import decode_image, fit_image_size, image_mime_type, web_image_filename
 from web import fetch_web_image, is_web_image_url
 
 gi.require_version("Gtk", "4.0")
@@ -103,9 +104,28 @@ def load_picture(widget, read_image, bounds, loaded, failed):
 class ReplyImages:
     """Share image loads across all renders of one reply."""
 
-    def __init__(self, documents):
+    def __init__(self, documents, save_web_image=None, *, saves=None):
         self.documents = documents
+        self.save_web_image = save_web_image
         self.requests = {}
+        self.saves = saves if saves is not None else {}
+
+    def save(self, source):
+        if (pending := self.saves.get(source)) is None or (pending.done() and not pending.result()):
+            pending = self.saves[source] = self.save_web_image(source)
+        return pending
+
+    def has_matching_image(self, source):
+        name = unquote(urlsplit(source).path.rsplit("/", 1)[-1])
+        if self.documents is None:
+            return False
+        with suppress(OSError):
+            return any(
+                image_mime_type(path.name) and path.is_file() and not path.is_symlink()
+                and (path.name == name or path.name == web_image_filename(source, (path.suffix,)))
+                for path in self.documents.root.iterdir()
+            )
+        return False
 
     def request(self, source):
         if source not in self.requests:
@@ -132,12 +152,15 @@ class _ImageLayout(Gtk.BoxLayout):
         return minimum, natural, baseline, natural_baseline
 
 
-class MarkdownImage(Gtk.Button):
+class MarkdownImage(Gtk.Overlay):
     """A reply image that can expand inline."""
 
     def __init__(self, images, value, alignment=Gtk.Align.START):
-        super().__init__(has_frame=False, halign=alignment, css_classes=["markdown-image"])
-        self.set_layout_manager(_ImageLayout(orientation=Gtk.Orientation.VERTICAL))
+        super().__init__(halign=alignment, css_classes=["markdown-image-overlay"])
+        self.zoom = Gtk.Button(has_frame=False, css_classes=["markdown-image"])
+        self.zoom.set_layout_manager(_ImageLayout(orientation=Gtk.Orientation.VERTICAL))
+        self.set_child(self.zoom)
+        self.save_button = None
         self.set_image(images, value)
 
     def set_image(self, images, value):
@@ -145,15 +168,18 @@ class MarkdownImage(Gtk.Button):
         from_web = is_web_image_url(source)
         description = alt or ("Web image" if from_web else source.rsplit("/", 1)[-1])
         status = Gtk.Label(label=f"Loading image: {description}", ellipsize=Pango.EllipsizeMode.END)
-        self.set_child(status)
-        self.set_sensitive(False)
-        self.set_tooltip_text(description)
+        self.zoom.set_child(status)
+        self.zoom.set_sensitive(False)
+        self.zoom.set_tooltip_text(description)
+        if self.save_button is not None:
+            self.remove_overlay(self.save_button)
+            self.save_button = None
         if handler := getattr(self, "_zoom_handler", None):
-            self.disconnect(handler)
+            self.zoom.disconnect(handler)
             self._zoom_handler = None
 
         def loaded(pixbuf):
-            if self.get_child() is not status:
+            if self.zoom.get_child() is not status:
                 return
             original_size = pixbuf.get_width(), pixbuf.get_height()
             if max(original_size) < _SMALL_IMAGE_EDGE:
@@ -180,25 +206,53 @@ class MarkdownImage(Gtk.Button):
                 overflow=Gtk.Overflow.HIDDEN,
                 alternative_text=description,
             )
-            self.set_child(picture)
-            self.set_sensitive(True)
-            self.set_can_focus(can_zoom)
+            self.zoom.set_child(picture)
+            self.zoom.set_sensitive(True)
+            self.zoom.set_can_focus(can_zoom)
+            if from_web and images.save_web_image is not None:
+                self._add_save_button(images, source)
             if not can_zoom:
                 return
 
             def zoom(_button):
                 expand = picture.get_paintable() == preview
                 picture.set_paintable(full if expand else preview)
-                self.set_tooltip_text("Click to shrink" if expand else "Click to enlarge")
+                self.zoom.set_tooltip_text("Click to shrink" if expand else "Click to enlarge")
 
-            self.set_tooltip_text("Click to enlarge")
-            self._zoom_handler = self.connect("clicked", zoom)
+            self.zoom.set_tooltip_text("Click to enlarge")
+            self._zoom_handler = self.zoom.connect("clicked", zoom)
 
         def failed():
-            if self.get_child() is status:
+            if self.zoom.get_child() is status:
                 status.set_text(f"Image unavailable: {description}")
 
-        _show_picture_when_mapped(self, lambda: images.request(source), loaded, failed)
+        _show_picture_when_mapped(self.zoom, lambda: images.request(source), loaded, failed)
+
+    def _add_save_button(self, images, source):
+        if images.has_matching_image(source):
+            return
+        label = "Save image to this chat's documents"
+        button = self.save_button = Gtk.Button(
+            icon_name="folder-download-symbolic", tooltip_text=label,
+            halign=Gtk.Align.END, valign=Gtk.Align.END, css_classes=["markdown-image-save"],
+        )
+        button.update_property([Gtk.AccessibleProperty.LABEL], [label])
+        self.add_overlay(button)
+
+        def ready(future):
+            if not future.result():
+                GLib.idle_add(button.show)
+
+        def save(_button):
+            button.hide()
+            images.save(source).add_done_callback(ready)
+
+        button.connect("clicked", save)
+        if (pending := images.saves.get(source)) is not None and (
+            not pending.done() or pending.result()
+        ):
+            button.hide()
+            pending.add_done_callback(ready)
 
 
 _INLINE = re.compile(

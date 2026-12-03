@@ -261,7 +261,7 @@ class ChatStore:
         chats.sort(key=sort_key)
         return chats
 
-    def add_documents(self, chat_id, paths, *, skipped=None):
+    def add_documents(self, chat_id, paths, *, skipped=None, preserve_images=False):
         folder = self.documents(chat_id)
         folder.mkdir(exist_ok=True)
         copied = []
@@ -273,7 +273,7 @@ class ChatStore:
             with path.open("rb") as source:
                 converted = None
                 mime = image_mime_type(path)
-                if mime and mime not in NATIVE_IMAGE_MIMES:
+                if not preserve_images and mime and mime not in NATIVE_IMAGE_MIMES:
                     try:
                         converted = image_to_png(mime, read_image(source, mime))
                     except ValueError:
@@ -284,7 +284,8 @@ class ChatStore:
                     if target.name.lower().endswith(".svg.gz"):
                         target = target.with_suffix("")
                     target = target.with_suffix(".png")
-                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.parent != folder:
+                    target.parent.mkdir(parents=True, exist_ok=True)
                 destination = target
                 while True:
                     try:
