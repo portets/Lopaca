@@ -36,10 +36,12 @@ from server_builds import (
     embedding_launch_parameters,
     embedding_path,
     managed_server_file,
+    managed_server_update,
     model_path,
     model_vision_family,
     vision_file_precision,
     vision_path,
+    vision_update_key,
 )
 from settings import (
     CHAT_SORT_OPTIONS,
@@ -47,6 +49,7 @@ from settings import (
     EMBEDDING_DOWNLOAD,
     MODEL_DOWNLOADS,
     MODEL_RECOMMENDATIONS,
+    UPDATE_CHECK_INTERVAL_SECONDS,
     VISION_DOWNLOADS,
 )
 
@@ -666,7 +669,10 @@ button.edit-button-pressed {
 .settings-row {
     /* Theme defaults; add overrides here when needed. */
 }
-.optional-features-highlight {
+.settings-attention,
+.general-tab-attention viewswitcher > button:nth-child(1),
+.model-tab-attention viewswitcher > button:nth-child(2),
+.knowledge-tab-attention viewswitcher > button:nth-child(3) {
     box-shadow: inset 0 0 0 2px @accent_color;
 }
 .settings-button {
@@ -975,6 +981,17 @@ class DownloadAction(Gtk.Button):
         self.set_tooltip_text(tooltip)
         self.set_sensitive(enabled)
 
+    def show_update(self, available, *, busy):
+        self.set_visible(bool(available))
+        self.show_action("update", enabled=not busy)
+
+
+def set_css_class(widget, name, enabled):
+    if enabled:
+        widget.add_css_class(name)
+    else:
+        widget.remove_css_class(name)
+
 
 def attachment_display_name(name, limit):
     name = " ".join(name.splitlines())
@@ -1088,10 +1105,15 @@ class ChatWindow(Adw.ApplicationWindow):
     __gsignals__: ClassVar = {
         "retrieval-settings-changed": (GObject.SignalFlags.RUN_LAST, None, ()),
         "optional-features-changed": (GObject.SignalFlags.RUN_LAST, None, ()),
+        "knowledge-catalog-changed": (GObject.SignalFlags.RUN_LAST, None, ()),
     }
 
     def refresh_retrieval_settings(self):
         self.emit("retrieval-settings-changed")
+
+    def knowledge_catalog_changed(self):
+        self.emit("knowledge-catalog-changed")
+        self._update_setup_highlights()
 
     def refresh_optional_features(self):
         self.emit("optional-features-changed")
@@ -1510,7 +1532,9 @@ class ChatWindow(Adw.ApplicationWindow):
             for key in keys
         )
         config = self.controller.model_configuration()
-        key = self.controller.model_switch_target
+        key = (
+            None if self.controller._pending_model_update else self.controller.model_switch_target
+        )
         if key is None and config:
             path = Path(config.get("model") or ".").expanduser()
             key = next((key for key in keys if self.controller.installed_model_path(key) == path),
@@ -2917,28 +2941,33 @@ class ChatWindow(Adw.ApplicationWindow):
                 or cached_server_config(folder)
             )
         dialog = self._app_settings_dialog
+        optional = self._offer_optional_features()
+        model_updates = self.controller.has_model_updates()
+        pack_updates = bool(self.controller.knowledge_updates)
         targets = [
             (self._settings_button, "first-launch-highlight", active and dialog is None),
             (
-                self._settings_button, "optional-features-highlight",
-                self._offer_optional_features(),
+                self._settings_button, "settings-attention",
+                optional or model_updates or pack_updates,
             ),
         ]
         model_visible = False
         if dialog is not None:
             page = dialog.get_visible_page()
             model_visible = page is not None and page.get_name() == "model"
-            targets.append((dialog, "first-launch-model-tab", active and not model_visible))
+            targets.extend((
+                (dialog, "first-launch-model-tab", active and not model_visible),
+                (dialog, "general-tab-attention", optional),
+                (dialog, "model-tab-attention", model_updates),
+                (dialog, "knowledge-tab-attention", pack_updates),
+            ))
         if hasattr(self, "_configured_server"):
             row = self._configured_server
             targets.append(
                 (row, "first-launch-highlight", active and model_visible and row.get_activatable())
             )
         for widget, css_class, highlight in targets:
-            if highlight:
-                widget.add_css_class(css_class)
-            else:
-                widget.remove_css_class(css_class)
+            set_css_class(widget, css_class, highlight)
 
     def _app_settings_closed(self, dialog):
         dialog.remove_css_class("first-launch-model-tab")
@@ -3332,7 +3361,7 @@ class ChatWindow(Adw.ApplicationWindow):
         group.add_css_class("settings-group")
         row = Adw.ActionRow(title="Download Optional Features (Recommended)", activatable=True)
         row.add_css_class("model-settings-summary-row")
-        row.add_css_class("optional-features-highlight")
+        row.add_css_class("settings-attention")
         row.set_tooltip_text(OPTIONAL_FEATURES_TOOLTIP)
         arrow = Gtk.Image(icon_name="go-next-symbolic", valign=Gtk.Align.CENTER)
         row.add_suffix(arrow)
@@ -3453,7 +3482,7 @@ class ChatWindow(Adw.ApplicationWindow):
     def refresh_model_configuration(self):
         downloading = (
             self._model_setup_downloading
-            or self.controller.model_file_download
+            or (self.controller.model_file_download and not self.controller._pending_model_update)
             or self.controller.vision_download_active
             or self.controller.embedding_download_active
             or any(percent is not None for _, percent in self._model_download.values())
@@ -3463,6 +3492,7 @@ class ChatWindow(Adw.ApplicationWindow):
         )
         self._update_model_picker()
         if not hasattr(self, "_configured_server"):
+            self._update_setup_highlights()
             return
         config = self.controller.model_configuration()
         external = config is None
@@ -3483,6 +3513,8 @@ class ChatWindow(Adw.ApplicationWindow):
         can_download = False
         managed = server_config.get("executable")
         server_available = managed and Path(managed).expanduser().is_file()
+        server_updating = self.controller.model_update_download == "server"
+        server_newer = server_available and managed_server_update(folder, managed)
         optional_stage = (
             self.controller.optional_features_stage
             if self.controller._pending_default_setup is not None else None
@@ -3506,14 +3538,33 @@ class ChatWindow(Adw.ApplicationWindow):
         self._configured_server.set_activatable(can_download)
         self._server_download_arrow.set_visible(can_download)
         title, subtitle, sensitive = server
+        if server_newer and not server_updating:
+            subtitle = " · ".join(filter(None, (subtitle, "Update available")))
+        self._server_update_action.show_update(
+            server_newer and not server_updating,
+            busy=busy or external or self.controller.vision_download_active
+            or self.controller.embedding_download_active,
+        )
+        server_cancel = self._server_update_action
+        if server_updating:
+            server_cancel.set_visible(True)
+            server_cancel.show_action("cancel", enabled=not (
+                self.controller.download_cancels["server"].is_set()
+                or self.controller.switching_model
+            ))
         self._configured_server.set_title(title)
         self._configured_server.set_subtitle(subtitle)
-        self._configured_server.set_sensitive(sensitive)
+        set_css_class(self._configured_server, "settings-attention", server_newer)
+        self._configured_server.set_sensitive(
+            sensitive or (not external and bool(server_newer or server_updating))
+        )
         self._update_setup_highlights()
         self._update_download_indicator(
             self._server_download_indicator,
-            f"{optional_stage} optional features" if optional_stage else "Downloading server",
-            downloading_server or bool(optional_stage),
+            f"{optional_stage} optional features" if optional_stage else
+            self._asset_update_stage("server", "Downloading server") if server_updating else
+            "Downloading server",
+            downloading_server or bool(optional_stage) or server_updating,
             server_percent,
         )
         selected_config = settings.get("model_server", {}) if external else config
@@ -3653,39 +3704,62 @@ class ChatWindow(Adw.ApplicationWindow):
             path = model_path(folder, key)
             installed = path.is_file()
             active = installed and path == selected
-            in_progress = percent is not None if key == downloading else key == file_job
+            updating = self.controller.model_update_download == key
+            newer = self.controller.model_updates.get(key) if installed else None
+            in_progress = updating or (
+                percent is not None if key == downloading else key == file_job
+            )
             if extra:
                 visible = key not in recommended_keys and (installed or in_progress)
                 row.set_visible(visible)
                 if not visible:
                     continue
+            size = asset.size
+            if installed:
+                with suppress(OSError):
+                    size = path.stat().st_size
             row.set_subtitle(
                 ("" if extra else f"{asset.name} · ")
                 + f"{asset.publisher} | {asset.quantization}"
-                + model_file_size(asset.size)
+                + model_file_size(size)
+                + (" · Update available" if newer and not updating else "")
             )
             if installed:
                 row.remove_css_class("dim-label")
             else:
                 row.add_css_class("dim-label")
-            cancellable = not installed and (key == file_job or (setup_busy and in_progress))
+            cancellable = updating or (
+                not installed and (key == file_job or (setup_busy and in_progress))
+            )
             cancelling = cancellable and self.controller.download_cancels["model"].is_set()
             if cancellable:
-                action.show_action("cancel", enabled=not cancelling)
+                action.show_action("cancel", enabled=not (
+                    cancelling or (updating and self.controller.switching_model)
+                ))
             elif installed:
                 action.show_action(
                     "remove", enabled=not (in_progress or setup_busy or external)
                 )
             else:
                 action.show_action("download", enabled=not setup_busy and not file_job)
+            row.update_action.show_update(
+                newer and not updating, busy=setup_busy or external
+                or self.controller.vision_download_active
+                or self.controller.embedding_download_active,
+            )
+            set_css_class(row, "settings-attention", newer)
             switch.set_visible(installed)
             switch.set_sensitive(installed and not setup_busy and not external)
             with switch.handler_block(handler):
                 switch.set_active(active)
             if not self._show_model_loading(path, indicator):
                 self._update_download_indicator(
-                    indicator, "Cancelling" if cancelling else "Downloading", in_progress,
-                    percent if key == downloading and not cancelling else None,
+                    indicator,
+                    self._asset_update_stage("model") if updating else
+                    "Cancelling" if cancelling else "Downloading",
+                    in_progress, percent if key == downloading and not cancelling and not (
+                        updating and self.controller._pending_model_update
+                    ) else None,
                 )
         self._refresh_vision_rows(config, rule, external)
         self._refresh_embedding_row(folder)
@@ -3709,9 +3783,12 @@ class ChatWindow(Adw.ApplicationWindow):
         if active:
             action.show_action("cancel", enabled=not cancelling)
         else:
-            action.show_action("remove" if installed else "download")
+            action.show_action("remove" if installed else "download",
+                               enabled=not self.controller.model_update_download)
         switch.set_visible(installed or available)
-        switch.set_sensitive((installed or available) and not active)
+        switch.set_sensitive(
+            (installed or available) and not active and not self.controller.model_update_download
+        )
         with switch.handler_block(handler):
             switch.set_active(available and config.get("enabled", True))
         self._update_download_indicator(
@@ -3804,11 +3881,17 @@ class ChatWindow(Adw.ApplicationWindow):
             )
             with switch.handler_block(handler):
                 switch.set_active(enabled)
-            job = downloading or explicit
+            update_job = next((
+                (family, precision) for precision in installed
+                if self.controller.model_update_download == vision_update_key(family, precision)
+            ), None)
+            job = downloading or explicit or update_job
             in_progress = job is not None and job[0] == family
             cancelling = in_progress and self.controller.download_cancels["vision"].is_set()
             if in_progress:
-                action.show_action("cancel", enabled=downloading is not None and not cancelling)
+                action.show_action("cancel", enabled=not cancelling and (
+                    bool(downloading) or (bool(update_job) and not self.controller.switching_model)
+                ))
             else:
                 action.show_action("remove" if installed else "download", enabled=not busy)
             precision = job[1] if in_progress else default_precision
@@ -3819,10 +3902,28 @@ class ChatWindow(Adw.ApplicationWindow):
                 )
             subtitle = precision
             if asset := VISION_DOWNLOADS[family].get(precision):
-                subtitle += model_file_size(asset.size)
+                size = asset.size
+                if precision in installed:
+                    with suppress(OSError):
+                        size = vision_path(folder, family, precision).stat().st_size
+                subtitle += model_file_size(size)
+            row.update_key = next((
+                vision_update_key(family, variant)
+                for variant in dict.fromkeys((precision, *installed))
+                if variant in installed and vision_update_key(family, variant)
+                in self.controller.model_updates
+            ), None)
+            if row.update_key and not update_job:
+                subtitle += " · Update available"
+            row.update_action.show_update(
+                row.update_key and not update_job, busy=busy or external
+                or self.controller.embedding_download_active or self.controller.model_setup_busy(),
+            )
+            set_css_class(row, "settings-attention", row.update_key)
             row.set_subtitle(subtitle)
             self._update_download_indicator(
-                indicator, "Cancelling" if cancelling else "Downloading", in_progress,
+                indicator, self._asset_update_stage("vision") if update_job else
+                "Cancelling" if cancelling else "Downloading", in_progress,
                 percent if job == downloading and not cancelling else None,
             )
         self._vision_group.set_visible(visible or "mmproj" in self._custom_file_groups)
@@ -3850,6 +3951,7 @@ class ChatWindow(Adw.ApplicationWindow):
                     lambda: self.controller.delete_vision(family),
                 ),
                 "vision",
+                on_update=lambda row=row: self.controller.download_model_update(row.update_key),
             )
             self._vision_group.add(row)
         self._add_custom_file_button(self._vision_group, "mmproj", "vision file")
@@ -3866,7 +3968,8 @@ class ChatWindow(Adw.ApplicationWindow):
             action, apply,
         )
 
-    def _model_row_controls(self, row, label, on_download, on_select, on_remove, kind):
+    def _model_row_controls(self, row, label, on_download, on_select, on_remove, kind,
+                            on_update=None):
         row.add_css_class("knowledge-packs-row")
         indicator = add_operation_indicator(row, visible=False)
         switch = Gtk.Switch(valign=Gtk.Align.CENTER)
@@ -3875,10 +3978,21 @@ class ChatWindow(Adw.ApplicationWindow):
             label, download=on_download, remove=on_remove,
             cancel=lambda: self.controller.cancel_model_download(kind),
         )
+        if on_update:
+            row.update_action = DownloadAction("Model", update=on_update)
+            row.update_action.set_visible(False)
+            row.add_suffix(row.update_action)
         row.add_suffix(switch)
         row.add_suffix(action)
         handler = switch.connect("notify::active", lambda button, _: on_select(button.get_active()))
         return row, action, switch, indicator, handler
+
+    def _asset_update_stage(self, kind, downloading="Downloading"):
+        if self.controller.download_cancels[kind].is_set():
+            return "Cancelling"
+        if self.controller.switching_model and self.controller._pending_model_update:
+            return "Loading"
+        return "Waiting" if self.controller._pending_model_update else downloading
 
     def _model_choices(self):
         group = Adw.PreferencesGroup(title="Configured Local Model")
@@ -3901,6 +4015,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 lambda active, role=role: self.controller.select_model(model_key(role), active),
                 lambda role=role: self._confirm_model_delete(model_key(role)),
                 "model",
+                on_update=lambda role=role: self.controller.download_model_update(model_key(role)),
             )
             group.add(row)
         self._extra_model_rows = {}
@@ -3913,6 +4028,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 lambda active, key=key: self.controller.select_model(key, active),
                 lambda key=key: self._confirm_model_delete(key),
                 "model",
+                on_update=lambda key=key: self.controller.download_model_update(key),
             )
         self._add_custom_file_button(group, "model", "model")
         return group
@@ -4181,6 +4297,12 @@ class ChatWindow(Adw.ApplicationWindow):
         self._server_download_indicator = add_operation_indicator(
             self._configured_server, visible=False
         )
+        self._server_update_action = DownloadAction(
+            "llama-server", update=lambda: self.controller.download_model_update("server"),
+            cancel=lambda: self.controller.cancel_model_download("server"),
+        )
+        self._server_update_action.set_visible(False)
+        self._configured_server.add_suffix(self._server_update_action)
         self._configured_server.connect(
             "activated",
             lambda *_: self.confirm_model_download(reconfigure=self._auto_configure_manual),
@@ -4520,7 +4642,9 @@ class ChatWindow(Adw.ApplicationWindow):
         alert.choose(self, None, confirmed)
 
     def _knowledge_settings_page(self, dialog):
-        page = Adw.PreferencesPage(title="Knowledge", icon_name="application-x-addon-symbolic")
+        page = Adw.PreferencesPage(
+            name="knowledge", title="Knowledge", icon_name="application-x-addon-symbolic",
+        )
         page.add_css_class("knowledge-page")
         page.connect("map", self._sync_native_scroll)
         group = Adw.PreferencesGroup(title="Knowledge Packs")
@@ -4557,12 +4681,9 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _populate_knowledge_packs(self, dialog, group):
         group.set_description("Download and manage knowledge packs.")
-        from packs import compatibility_error, load_catalog
+        from packs import compatibility_error, pack_update_available
 
-        try:
-            catalog = load_catalog()
-        except (OSError, ValueError):
-            catalog = {}
+        catalog = self.controller.knowledge_catalog
         rows = []
         indicators = {}
         merge = Gtk.Button(
@@ -4579,10 +4700,12 @@ class ChatWindow(Adw.ApplicationWindow):
         self._knowledge_refresh = None
         is_open = True
         merge_confirming = False
+        check_dependencies = True
 
         def closed(*_):
             nonlocal is_open
             is_open = False
+            self.disconnect(catalog_handler)
             if self._knowledge_refresh == refresh:
                 self._knowledge_refresh = None
 
@@ -4617,9 +4740,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 subtitle = format_size(manifest["size_bytes"])
                 release = catalog.get(key)
                 compatible = release is not None and not compatibility_error(release)
-                newer = compatible and release["release_sequence"] > manifest.get(
-                    "release_sequence", 0
-                )
+                newer = pack_update_available(manifest, release)
                 if newer:
                     subtitle += " · Update available"
                 error = manifest.get("compatibility_error")
@@ -4627,6 +4748,7 @@ class ChatWindow(Adw.ApplicationWindow):
                     title=manifest["title"], subtitle=error or subtitle, use_markup=False
                 )
                 row.add_css_class("knowledge-packs-row")
+                set_css_class(row, "settings-attention", newer)
                 if manifest.get("contains"):
                     info = Gtk.Label(label="Hover for pack information", valign=Gtk.Align.CENTER)
                     info.add_css_class("knowledge-packs-info")
@@ -4825,6 +4947,8 @@ class ChatWindow(Adw.ApplicationWindow):
 
             def finish(error):
                 self._knowledge_jobs.remove(job)
+                self.controller.refresh_knowledge_updates()
+                self._update_setup_highlights()
                 notify()
                 if error:
                     self._show_alert("Knowledge pack operation failed", error)
@@ -4884,41 +5008,29 @@ class ChatWindow(Adw.ApplicationWindow):
 
         merge.connect("clicked", confirm_merge)
         self._knowledge_refresh = refresh
-        refresh()
 
-        def fetch_catalog():
-            try:
-                updated = load_catalog(refresh=True)
-            except (OSError, ValueError) as exc:
+        def apply_catalog(*_):
+            nonlocal catalog, check_dependencies
+            catalog = self.controller.knowledge_catalog
+            error = self.controller.knowledge_catalog_error
+            group.set_description(
+                f"Could not refresh catalog: {error}" if error else
+                "Download and manage knowledge packs."
+            )
+            ensure_dependencies = check_dependencies and bool(catalog) and error == ""
+            if error is not None:
+                check_dependencies = False
+            if ensure_dependencies and self.controller.knowledge.missing_dependencies():
+                installed = self.controller.knowledge.list_packs()
+                consumer = next((key for key, item, _ in installed if item.get("requires")), None)
+                if consumer and not any(job.get("key") == consumer for job in self._knowledge_jobs):
+                    enqueue({
+                        "kind": "dependencies", "key": consumer, "title": "Shared Wikipedia data",
+                    })
+            refresh()
 
-                def failed(error=str(exc)):
-                    if is_open:
-                        group.set_description(f"Could not refresh catalog: {error}")
-
-                self.dispatch(failed)
-                return
-
-            def apply_catalog():
-                nonlocal catalog
-                catalog = updated
-                if self.controller.knowledge.missing_dependencies():
-                    installed = self.controller.knowledge.list_packs()
-                    consumer = next((k for k, m, _ in installed if m.get("requires")), None)
-                    if consumer and not any(j.get("key") == consumer for j in self._knowledge_jobs):
-                        enqueue(
-                            {
-                                "kind": "dependencies",
-                                "key": consumer,
-                                "title": "Shared Wikipedia data",
-                            }
-                        )
-                if is_open:
-                    group.set_description("Download and manage knowledge packs.")
-                refresh()
-
-            self.dispatch(apply_catalog)
-
-        threading.Thread(target=fetch_catalog, daemon=True).start()
+        catalog_handler = self.connect("knowledge-catalog-changed", apply_catalog)
+        apply_catalog()
 
     def _show_document_drop(self, chat_id, *, attach=False):
         dialog = Adw.Dialog(title="Add Documents", content_width=520)
@@ -5315,9 +5427,13 @@ class Lopaca(Adw.Application):
     def __init__(self, controller):
         super().__init__(application_id="app.lopaca.Lopaca")
         self.controller = controller
+        self._update_check_timer = None
         GLib.set_application_name("Lopaca")
 
     def do_shutdown(self):
+        if self._update_check_timer is not None:
+            GLib.source_remove(self._update_check_timer)
+            self._update_check_timer = None
         self.controller.cancel_chat_warm()
         self.controller._model_file_stop.set()
         self.controller.recall_embeddings.close()
@@ -5329,3 +5445,8 @@ class Lopaca(Adw.Application):
         if not window:
             window = ChatWindow(self, self.controller)
         window.present()
+        if self._update_check_timer is None:
+            self.controller.check_for_updates()
+            self._update_check_timer = GLib.timeout_add_seconds(
+                UPDATE_CHECK_INTERVAL_SECONDS, self.controller.check_for_updates,
+            )

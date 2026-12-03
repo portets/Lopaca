@@ -89,6 +89,15 @@ class RecallEmbeddings:
                 return self._session
         return None
 
+    @staticmethod
+    def validate_model(config):
+        session = _EmbeddingSession(config)
+        try:
+            session._start()
+            session._embed(["Lopaca embedding test"], timeout=3)
+        finally:
+            session.close()
+
     def schedule(self, path, table="passages"):
         with self._lock:
             if self._session and self._session.available:

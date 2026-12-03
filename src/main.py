@@ -12,7 +12,8 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -67,7 +68,7 @@ from optional_features import (
     optional_features_ready,
     optional_python,
 )
-from packs import optional_numpy
+from packs import load_catalog, optional_numpy, pack_update_available
 from rag import (
     DocumentIndexer,
     MissingDocumentLibraryError,
@@ -86,16 +87,23 @@ from server_builds import (
     higher_model_tier,
     install_embedding,
     install_model,
+    install_server_update,
     install_vision,
     installed_vision_path,
     managed_server_file,
+    managed_server_update,
     managed_vision_file,
+    managed_weight_assets,
     model_download_path,
     model_path,
     model_vision_family,
     recommendation_for_config,
+    remove_replaced_server,
+    replace_model_weights,
+    stage_model_update,
     vision_file_precision,
     vision_path,
+    vision_update_key,
 )
 from settings import (
     APP_DIR,
@@ -105,12 +113,32 @@ from settings import (
     MODEL_HARDWARE_WARNINGS,
     MODEL_RECOMMENDATIONS,
     VISION_DOWNLOADS,
+    ModelDownload,
     Settings,
 )
 from storage import ChatStore, MemoryStore
-from web import check_download_space, fetch_web_image, is_disk_space_error, web_search_available
+from web import (
+    check_download_space,
+    fetch_web_image,
+    is_disk_space_error,
+    matches_download,
+    model_repository_files,
+    web_search_available,
+)
 
 CUSTOM_MODEL_FILE_KINDS = ("executable", "model", "mmproj")
+
+
+@dataclass(frozen=True)
+class _ModelUpdate:
+    key: str
+    kind: str
+    item: str | tuple | None
+    path: Path
+    identity: list
+    asset: ModelDownload | None = None
+    staged: Path | None = None
+    server: dict | None = None
 
 
 def build_system_prompt(agent_mode, style="neutral", *, memories=False):
@@ -252,12 +280,20 @@ class ChatController:
         self.model_switch_target = None
         self.switching_model = False
         self.model_file_download = None
+        self.model_updates = {}
+        self.model_update_download = None
+        self._pending_model_update = None
+        self._checking_model_updates = False
+        self._checking_knowledge_updates = False
+        self.knowledge_catalog = {}
+        self.knowledge_catalog_error = None
+        self.knowledge_updates = set()
         self.optional_features_stage = None
         self._pending_default_setup = None
         self._hardware_upgrade_offer = None
         self._hardware_upgrade_pending = None
         self.download_cancels = {
-            kind: threading.Event() for kind in ("model", "vision", "embedding")
+            kind: threading.Event() for kind in ("model", "vision", "embedding", "server")
         }
         self._vision_download_lock = threading.Lock()
         self.embedding_download_active = False
@@ -279,6 +315,8 @@ class ChatController:
     def attach(self, view):
         self.view = view
         self.store.ensure()
+        with suppress(OSError, ValueError):
+            self.knowledge_catalog = load_catalog(folder=self.knowledge.folder)
         app_settings = self.store.load_app_settings()
         try:
             app_settings = self._apply_advanced_model_settings(app_settings)
@@ -796,6 +834,9 @@ class ChatController:
                                upgrade_from=None):
         self.download_cancels["model"].clear()
         folder = self.store.root.parent
+        def verified_model(key):
+            return self._verified_managed_weight(key, model_path(folder, key))
+
         fresh_downloads = {
             str(model_path(folder, key)): key for key in MODEL_DOWNLOADS
             if not installed and not (model_path(folder, key).exists()
@@ -915,6 +956,7 @@ class ChatController:
                             ),
                             on_model=queue_assets,
                             upgrade_from=upgrade_from,
+                            verified_model=verified_model,
                         )
                     finally:
                         vision_stop.set()
@@ -981,6 +1023,9 @@ class ChatController:
             cancel = self.download_cancels["vision"]
             cancel.clear()
             try:
+                path = vision_path(folder, family, precision)
+                if self._verified_managed_weight(vision_update_key(family, precision), path):
+                    return path
                 return install_vision(
                     folder, family, precision, lambda: stopped() or cancel.is_set(),
                     progress, discard=cancel.is_set,
@@ -1160,6 +1205,7 @@ class ChatController:
         config = self.model_configuration()
         if (
             not config
+            or self.model_update_download
             or family != model_vision_family(self.store.root.parent, config.get("model"))
             or self._model_selection_busy()
         ):
@@ -1388,7 +1434,7 @@ class ChatController:
 
     def download_embedding(self, *, automatic=False, profile=None):
         stopped = self._model_file_stop.is_set
-        if self.embedding_download_active or stopped():
+        if self.embedding_download_active or self.model_update_download or stopped():
             return
         config = self.store.load_app_settings().get("embedding_model", {})
         original_path = config.get("path", "")
@@ -1451,6 +1497,8 @@ class ChatController:
         threading.Thread(target=download, daemon=True).start()
 
     def select_embedding(self, active):
+        if self.model_update_download:
+            return
         settings = self.store.load_app_settings()
         drafts = settings.get("advanced_model_settings", {})
         model_draft = drafts.get("model_server", {})
@@ -1480,6 +1528,8 @@ class ChatController:
         self.view.refresh_model_configuration()
 
     def delete_embedding(self):
+        if self.model_update_download:
+            return
         if self.embedding_download_active:
             return
         path = embedding_path(self.store.root.parent)
@@ -1550,8 +1600,293 @@ class ChatController:
         threading.Thread(target=download, daemon=True).start()
 
     def cancel_model_download(self, kind):
+        pending = self._pending_model_update
+        if pending and pending.kind == kind and self.switching_model:
+            return
         self.download_cancels[kind].set()
+        if pending and pending.kind == kind:
+            self.model_switch_target = None
+            self._finish_model_update(pending, False)
+            self.view.update_send_button()
+            self._drain_messages()
         self.view.refresh_model_configuration()
+
+    def check_for_updates(self):
+        if self._model_file_stop.is_set():
+            return False
+        self.check_model_updates()
+        self.check_knowledge_updates()
+        return True
+
+    def check_knowledge_updates(self):
+        if self._checking_knowledge_updates:
+            return
+        self._checking_knowledge_updates = True
+
+        def check():
+            catalog, error = None, ""
+            try:
+                catalog = load_catalog(refresh=True, folder=self.knowledge.folder)
+            except (OSError, ValueError, HTTPException) as exc:
+                error = str(exc)
+                with suppress(OSError, ValueError):
+                    catalog = load_catalog(folder=self.knowledge.folder)
+            if not self._model_file_stop.is_set():
+                self.view.dispatch(self._knowledge_updates_checked, catalog, error)
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def _knowledge_updates_checked(self, catalog, error):
+        self._checking_knowledge_updates = False
+        if catalog is not None:
+            self.knowledge_catalog = catalog
+        self.knowledge_catalog_error = error
+        self.refresh_knowledge_updates()
+        self.view.knowledge_catalog_changed()
+
+    def refresh_knowledge_updates(self):
+        try:
+            installed = self.knowledge.list_packs()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logging.info("Could not check installed knowledge packs: %s", exc)
+            return
+        self.knowledge_updates = {
+            key for key, manifest, _ in installed
+            if not manifest.get("hidden")
+            and pack_update_available(manifest, self.knowledge_catalog.get(key))
+        }
+
+    def check_model_updates(self):
+        if self._checking_model_updates:
+            return
+        folder = self.store.root.parent
+        installed = {
+            key: (path, asset, identity)
+            for key, _, _, path, asset in managed_weight_assets(folder)
+            if (identity := self._model_file_identity(path)) is not None
+        }
+        if not installed:
+            return
+        self._checking_model_updates = True
+        saved = self.store.load_app_settings().get("model_update_checks", {})
+
+        def check():
+            repositories, available, verified = {}, {}, {}
+            for key, (path, asset, identity) in installed.items():
+                if self._model_file_stop.is_set():
+                    return
+                if asset.repository not in repositories:
+                    try:
+                        repositories[asset.repository] = model_repository_files(asset.repository)
+                    except (OSError, ValueError, HTTPException, KeyError, TypeError) as exc:
+                        logging.info(
+                            "Could not check model updates for %s: %s", asset.repository, exc,
+                        )
+                        repositories[asset.repository] = {}
+                if not (remote := repositories[asset.repository].get(asset.filename)):
+                    continue
+                revision, size, sha256 = remote
+                previous = saved.get(key, {})
+                try:
+                    matched = (
+                        previous["matches"]
+                        if previous.get("identity") == identity and previous.get("sha256") == sha256
+                        and isinstance(previous.get("matches"), bool)
+                        else matches_download(
+                            path, size=size, sha256=sha256,
+                            stopped=self._model_file_stop.is_set,
+                        )
+                    )
+                except InterruptedError:
+                    return
+                except OSError:
+                    continue
+                verified[key] = {"identity": identity, "sha256": sha256, "matches": matched}
+                if not matched:
+                    available[key] = replace(asset, revision=revision, size=size, sha256=sha256)
+            self.view.dispatch(self._model_updates_checked, available, verified)
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def has_model_updates(self):
+        folder = self.store.root.parent
+        server = self.managed_model_server_config(self.store.load_app_settings()) or {}
+        return bool(
+            managed_server_update(folder, server.get("executable"))
+            or (self.model_updates and any(
+                key in self.model_updates and path.is_file()
+                for key, _, _, path, _ in managed_weight_assets(folder)
+            ))
+        )
+
+    def _model_updates_checked(self, available, verified):
+        self._checking_model_updates = False
+        folder = self.store.root.parent
+        verified = {
+            key: verified[key] for key, _, _, path, _ in managed_weight_assets(folder)
+            if key in verified and self._model_file_identity(path) == verified[key]["identity"]
+        }
+        self.model_updates = {
+            key: asset for key, asset in self.model_updates.items() if key not in verified
+        } | {key: asset for key, asset in available.items() if key in verified}
+        if verified:
+            settings = self.store.load_app_settings()
+            settings.setdefault("model_update_checks", {}).update(verified)
+            settings.setdefault("managed_weight_files", {}).update({
+                key: record["identity"] for key, record in verified.items() if record["matches"]
+            })
+            with suppress(OSError):
+                self.store.save_app_settings(settings)
+        self.view.refresh_model_configuration()
+
+    def download_model_update(self, key):
+        if self.model_setup_busy() or self.vision_download_active or self.embedding_download_active:
+            return
+        folder = self.store.root.parent
+        if key == "server":
+            settings = self.store.load_app_settings()
+            server = self.managed_model_server_config(settings) or {}
+            path = Path(server.get("executable") or ".")
+            target = managed_server_update(folder, path)
+            if not target:
+                return
+            kind, item, asset = "server", None, None
+        else:
+            asset = self.model_updates.get(key)
+            if asset is None:
+                return
+            _, kind, item, path, _ = next(
+                row for row in managed_weight_assets(folder) if row[0] == key
+            )
+            target = None
+        if self.model_configuration() is None:
+            return
+        identity = self._model_file_identity(path)
+        if identity is None:
+            return
+        if target and settings.get("managed_model_server") != server:
+            settings["managed_model_server"] = server
+            try:
+                self.store.save_app_settings(settings)
+            except OSError as exc:
+                self._show_download_error("Could not start server update", exc)
+                return
+        update = _ModelUpdate(key, kind, item, path, identity, asset)
+        self.model_file_download = self.model_update_download = key
+        cancel = self.download_cancels[kind]
+        cancel.clear()
+        self.view.refresh_model_configuration()
+        embedding = self._embedding_configuration() if kind == "server" else None
+
+        def download():
+            result, error = update, None
+
+            def stopped():
+                return cancel.is_set() or self._model_file_stop.is_set()
+
+            try:
+                if target:
+                    release = install_server_update(
+                        folder, target, stopped,
+                        lambda stage, _, percent: self._model_download_progress(
+                            stage, None, percent,
+                        ),
+                    )
+                    if server.get("recommendation") in MODEL_RECOMMENDATIONS:
+                        release["recommendation"] = server["recommendation"]
+                    if embedding and Path(embedding[0]).expanduser() == path and not stopped():
+                        self.recall_embeddings.validate_model(
+                            (release["executable"], *embedding[1:])
+                        )
+                    result = replace(update, server=release)
+                else:
+                    staged = stage_model_update(
+                        path, asset, stopped, self._model_download_progress,
+                        kind, item, cancel.is_set,
+                    )
+                    result = replace(update, staged=staged)
+            except InterruptedError:
+                pass
+            except (OSError, ValueError, RuntimeError, HTTPException) as exc:
+                error = exc
+            if not self._model_file_stop.is_set():
+                self.view.dispatch(self._model_update_ready, result, error)
+
+        threading.Thread(target=download, daemon=True).start()
+
+    def _model_update_ready(self, update, error):
+        if (
+            error or not (update.staged or update.server)
+            or self.download_cancels[update.kind].is_set()
+        ):
+            self._finish_model_update(update, False, error)
+            return
+        self._pending_model_update = update
+        self.model_switch_target = update.key
+        self.cancel_chat_warm()
+        self.view.update_model_download(update.kind, update.item, None)
+        self.view.update_send_button()
+        self.view.schedule_model_switch()
+
+    def _finish_model_update(self, update, installed, error=None):
+        self._pending_model_update = None
+        self.model_file_download = self.model_update_download = None
+        if update.staged:
+            with suppress(OSError):
+                update.staged.unlink(missing_ok=True)
+        if installed:
+            self.model_updates.pop(update.key, None)
+            if update.asset:
+                self._record_weight_update(update)
+                self.view.notify(f"Updated {update.asset.name} {update.asset.quantization}")
+            else:
+                self.view.notify("Updated llama-server")
+        if error:
+            self._show_download_error("Update failed", error)
+        self.view.update_model_download(update.kind, update.item, None)
+
+    def _record_weight_update(self, update):
+        identity = self._model_file_identity(update.path)
+        settings = self.store.load_app_settings()
+        settings.setdefault("model_update_checks", {})[update.key] = {
+            "identity": identity, "sha256": update.asset.sha256, "matches": True,
+        }
+        settings.setdefault("managed_weight_files", {})[update.key] = identity
+        automatic = settings.get("automatic_model_files", {})
+        if automatic.get(update.key) == update.identity:
+            automatic[update.key] = identity
+        with suppress(OSError):
+            self.store.save_app_settings(settings)
+
+    def _save_server_update(self, update):
+        settings = self.store.load_app_settings()
+        settings["managed_model_server"] = update.server
+        config = settings.get("model_server", {})
+        if Path(config.get("executable") or ".").expanduser() == update.path:
+            settings["model_server"] = {**config, **update.server}
+        draft = settings.get("advanced_model_settings", {}).get("model_server", {})
+        if Path(draft.get("executable") or ".").expanduser() == update.path:
+            draft["executable"] = update.server["executable"]
+        self.store.save_app_settings(settings)
+        custom_files = settings.get("custom_model_files", {}).get("executable", {})
+        if any(
+            Path(filename).expanduser().resolve().is_relative_to(update.path.parent.resolve())
+            for filename in custom_files
+        ):
+            return
+        try:
+            remove_replaced_server(self.store.root.parent, update.path)
+        except OSError as exc:
+            self.view.notify(f"Could not remove the previous server build: {exc}")
+
+    def _verified_managed_weight(self, key, path):
+        settings = self.store.load_app_settings()
+        identity = self._model_file_identity(path)
+        checked = settings.get("model_update_checks", {}).get(key, {})
+        return identity is not None and (
+            settings.get("managed_weight_files", {}).get(key) == identity
+            or (checked.get("matches") is True and checked.get("identity") == identity)
+        )
 
     def _finish_model_download(self, key, failure_title, error):
         self.model_file_download = None
@@ -1603,6 +1938,8 @@ class ChatController:
         return tuple(sorted(keys, key=added))
 
     def request_model_switch(self, key, *, reload=False):
+        if self._pending_model_update:
+            return
         config = self.model_configuration()
         if config is None or key not in self.installed_models():
             return
@@ -1624,6 +1961,8 @@ class ChatController:
             return False
         if self.busy or self.model_server.busy:
             return True
+        if self._pending_model_update:
+            return self._try_model_update(self._pending_model_update)
         config = self.model_configuration()
         installed = self.installed_models()
         if config is None or key not in installed:
@@ -1658,6 +1997,83 @@ class ChatController:
             self.view.update_send_button()
             self._drain_messages()
         return False
+
+    def _try_model_update(self, update):
+        if not self._model_lock.acquire(blocking=False):
+            return True
+        started = succeeded = False
+        error = None
+        try:
+            running = self.model_server.running_config or {}
+            active_field = {"model": "model", "vision": "mmproj", "server": "executable"}.get(
+                update.kind
+            )
+            active = active_field and (
+                Path(running.get(active_field) or ".").expanduser() == update.path
+                and (update.kind != "vision" or (running.get("load_vision")
+                     and not running.get("vision_fallback")))
+            )
+            external = self.model_configuration() is None
+            if self.download_cancels[update.kind].is_set():
+                pass
+            elif external or self._model_file_identity(update.path) != update.identity:
+                error = "The model configuration or file changed during the download."
+            elif active:
+                self.switching_model = True
+                self.cancel_chat_warm()
+
+                def loaded(_config):
+                    nonlocal succeeded
+                    succeeded = True
+
+                def finished():
+                    try:
+                        connected, props = self._probe_connection()
+                    finally:
+                        self._model_lock.release()
+                    self.view.dispatch(self._finish_active_model_update, update, succeeded,
+                                       connected, props)
+
+                replacement = (
+                    partial(replace_model_weights, update.path, update.staged)
+                    if update.staged else None
+                )
+                started = self.model_server.connect(
+                    running | (update.server or {}), replace_weights=replacement,
+                    restore_on_failure=True, on_config=loaded, on_finished=finished,
+                )
+                if started:
+                    self.view.refresh_model_configuration()
+                    return False
+                error = "Could not restart the model server."
+            else:
+                if update.server:
+                    self._save_server_update(update)
+                    self._refresh_embedding_indexes()
+                else:
+                    update.staged.replace(update.path)
+                succeeded = True
+        except OSError as exc:
+            error = exc
+        finally:
+            if not started:
+                self._model_lock.release()
+        self.switching_model = False
+        self.model_switch_target = None
+        self._finish_model_update(update, succeeded, error)
+        self.view.update_send_button()
+        self._drain_messages()
+        return False
+
+    def _finish_active_model_update(self, update, succeeded, connected, props):
+        error = None
+        if succeeded and update.server:
+            try:
+                self._save_server_update(update)
+            except OSError as exc:
+                error = exc
+        self._finish_model_update(update, succeeded, error)
+        self._finish_model_switch(update.key, connected, props)
 
     def _finish_model_switch(self, key, connected, props):
         self.switching_model = False

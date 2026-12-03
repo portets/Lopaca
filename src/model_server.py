@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -275,6 +275,7 @@ class ModelServer:
         on_config=None,
         on_finished=None,
         restore_on_failure=False,
+        replace_weights=None,
     ):
         with self._lock:
             if self.busy or self._closed.is_set():
@@ -283,7 +284,7 @@ class ModelServer:
         threading.Thread(
             target=self._connect,
             args=(dict(config), startup, prepare, prepare_config, on_config, on_finished,
-                  restore_on_failure),
+                  restore_on_failure, replace_weights),
             daemon=True,
         ).start()
         return True
@@ -330,10 +331,12 @@ class ModelServer:
             return probe.connect_ex((address.hostname, address.port or 80)) == 0
 
     def _connect(self, config, startup, prepare, prepare_config, on_config, on_finished,
-                 restore_on_failure=False):
+                 restore_on_failure=False, replace_weights=None):
         args = None
         previous = self.running_config if restore_on_failure else None
         succeeded = False
+        weights = ExitStack()
+        commit_weights = None
         try:
             prepared = False
             replacing = prepare is not None and self.running_config is not None
@@ -344,7 +347,7 @@ class ModelServer:
                     prepared = True
                 if self._closed.is_set():
                     return
-                if config != self._config:
+                if config != self._config or replace_weights:
                     # Validate first: an incomplete edit must not stop a working model.
                     launch_command(config, self.url)
                     self._restart_process()
@@ -379,6 +382,8 @@ class ModelServer:
                 if self._closed.is_set():
                     return
                 args = launch_command(selected, self.url)
+                if replace_weights:
+                    commit_weights = weights.enter_context(replace_weights())
                 if replacing and self.running_config is not None:
                     self._restart_process()
                 replacing = False
@@ -409,6 +414,8 @@ class ModelServer:
                     continue
                 if on_config:
                     on_config(selected)
+                if commit_weights:
+                    commit_weights()
                 succeeded = True
                 self._state("Connected")
                 return
@@ -426,6 +433,11 @@ class ModelServer:
                 report = self.on_disk_error if is_disk_space_error(exc) else self.on_error
                 report(details)
         finally:
+            try:
+                weights.close()
+            except OSError as exc:
+                previous = None
+                self.on_error(f"Could not restore the previous model file: {exc}")
             if (
                 previous and not succeeded and self.running_config is None
                 and not self._closed.is_set()
@@ -504,7 +516,7 @@ class ModelServer:
         try:
             if not self._wait_for_health(process):
                 return False
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, HTTPException):
             if process.poll() is None:
                 self._stop_process(process)
             reader.join(timeout=1)

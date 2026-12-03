@@ -5,6 +5,7 @@ from pathlib import Path
 
 APP_DIR = Path.home() / ".local" / "share" / "lopaca"
 CHATS_DIR = APP_DIR / "chats"
+UPDATE_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 
 CHAT_SORT_OPTIONS = (
     ("recently_used", "Recently Used"),
@@ -180,9 +181,15 @@ class VisionDownload:
     size: int
     sha256: str
 
-    def url(self, precision):
+    def filename(self, precision):
         variant = "F16" if precision == "FP16" else precision
-        return f"https://huggingface.co/{self.repository}/resolve/{self.revision}/mmproj-{variant}.gguf"
+        return f"mmproj-{variant}.gguf"
+
+    def url(self, precision):
+        return (
+            f"https://huggingface.co/{self.repository}/resolve/{self.revision}/"
+            f"{self.filename(precision)}"
+        )
 
 
 # These projectors match the Qwen 3.5 9B and Qwen 3.8 27B architectures above.

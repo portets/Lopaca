@@ -133,6 +133,26 @@ def matches_download(path, *, size, sha256, stopped):
     return path.stat().st_size == size and _hash_file(path, stopped).hexdigest() == sha256
 
 
+def model_repository_files(repository):
+    """Get revision and verified-download metadata for public Hub files."""
+    url = "https://huggingface.co/api/models/" + quote(repository, safe="/") + "?blobs=true"
+    with urlopen(url, timeout=8) as response:
+        data = response.read(2 * 1024**2 + 1)
+    if len(data) > 2 * 1024**2:
+        raise ValueError("Model repository metadata is too large.")
+    info = json.loads(data)
+    revision = info["sha"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Model repository did not provide a pinned revision.")
+    files = {}
+    for item in info["siblings"]:
+        if lfs := item.get("lfs"):
+            size, digest = lfs.get("size"), lfs.get("sha256")
+            if type(size) is int and size > 0 and re.fullmatch(r"[0-9a-f]{64}", digest or ""):
+                files[item["rfilename"]] = (revision, size, digest)
+    return files
+
+
 class DownloadChecksumError(ValueError):
     pass
 

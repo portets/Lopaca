@@ -305,6 +305,13 @@ def validate_catalog(data):
     return releases
 
 
+def pack_update_available(installed, release):
+    return bool(
+        release and not compatibility_error(release)
+        and release["release_sequence"] > installed.get("release_sequence", 0)
+    )
+
+
 def load_catalog(*, refresh=False, folder=None):
     path = (folder or APP_DIR / "knowledge") / "catalog.json"
     if refresh:

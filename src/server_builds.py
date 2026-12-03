@@ -11,8 +11,9 @@ import shutil
 import struct
 import subprocess
 import tarfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +27,7 @@ from settings import (
     MODEL_TOTAL_RAM_DISCOUNT_GIB,
     MODEL_TOTAL_VRAM_DISCOUNT_GIB,
     VISION_DOWNLOADS,
+    ModelDownload,
 )
 from web import (
     DownloadChecksumError,
@@ -608,6 +610,31 @@ def managed_server_file(folder, filename):
     return _managed_server_build(folder, Path(filename or ".").expanduser()) is not None
 
 
+def managed_server_update(folder, filename):
+    path = Path(filename or ".").expanduser()
+    if (build := _managed_server_build(folder, path)) and path.is_file():
+        version, arch, backend = build
+        if version != _RELEASE and arch == _server_arch():
+            return arch, backend
+    return None
+
+
+def install_server_update(folder, target, stopped, progress):
+    arch, backend = target
+    candidates = [entry for entry in _candidates(arch) if entry[0] == backend]
+    if not candidates:
+        raise ValueError(f"The current {BACKEND_LABELS[backend]} backend is unavailable.")
+    updated = next(_verified_servers(folder, arch, candidates, stopped, progress), None)
+    if updated is None:
+        raise InterruptedError("Download cancelled.")
+    return updated
+
+
+def remove_replaced_server(folder, executable):
+    if managed_server_update(folder, executable):
+        shutil.rmtree(executable.parent)
+
+
 _GGUF_SCALARS = struct.Struct("<I")
 _GGUF_VALUE_SIZES = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
 _GGUF_PRECISION = {
@@ -775,6 +802,61 @@ def install_model(folder, key, stopped, on_progress, *, discard=lambda: False):
     return _install_model_asset(folder, asset, stopped, on_progress, "model", key, discard)
 
 
+def managed_weight_assets(folder):
+    for key, asset in MODEL_DOWNLOADS.items():
+        yield key, "model", key, model_path(folder, key), asset
+    for family, variants in VISION_DOWNLOADS.items():
+        for precision, asset in variants.items():
+            item = family, precision
+            release = ModelDownload(
+                f"Qwen {family} Vision", "Unsloth", precision,
+                asset.repository, asset.revision, asset.filename(precision),
+                asset.size, asset.sha256,
+            )
+            yield vision_update_key(*item), "vision", item, vision_path(folder, *item), release
+
+
+def vision_update_key(family, precision):
+    return f"vision:{family}:{precision}"
+
+
+def stage_model_update(path, asset, stopped, on_progress, stage, item, discard):
+    staged = path.with_name(f".{path.stem}-{asset.sha256}.gguf")
+    expected = {"size": asset.size, "sha256": asset.sha256, "stopped": stopped}
+    if not staged.is_file() or not matches_download(staged, **expected):
+        _download_gguf(staged, asset.url, expected, on_progress, stage, item, discard)
+    return staged
+
+
+@contextmanager
+def replace_model_weights(path, staged):
+    """Keep the previous weights available until the new server is healthy."""
+    backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.previous")
+    os.link(path, backup)
+    try:
+        staged.replace(path)
+    except OSError:
+        backup.unlink(missing_ok=True)
+        raise
+    committed = False
+
+    def commit():
+        nonlocal committed
+        committed = True
+
+    try:
+        yield commit
+    finally:
+        if committed:
+            with suppress(OSError):
+                backup.unlink(missing_ok=True)
+        else:
+            try:
+                backup.replace(path)
+            except OSError as exc:
+                raise OSError(f"The previous weights are still at {backup}. {exc}") from exc
+
+
 def install_embedding(folder, stopped, on_progress, *, discard=lambda: False):
     return _install_model_asset(
         folder, EMBEDDING_DOWNLOAD, stopped, on_progress, "embedding", None, discard
@@ -938,7 +1020,7 @@ def _verified_servers(folder, arch, candidates, stopped, on_progress):
 def default_model_configs(
     folder, stopped, on_progress, *, model_key=None, custom_model=None, installed=False,
     discard=lambda: False, on_disk_warning=lambda _message: None,
-    on_model=lambda _server, _key: None, upgrade_from=None,
+    on_model=lambda _server, _key: None, upgrade_from=None, verified_model=lambda _key: False,
 ):
     """Start both downloads together when the hardware identifies a model."""
     arch = _server_arch()
@@ -969,6 +1051,8 @@ def default_model_configs(
 
     def download(key, cancelled):
         try:
+            if verified_model(key):
+                return model_path(folder, key)
             return install_model(folder, key, cancelled, on_progress, discard=discard)
         finally:
             on_progress("model", key, None)
