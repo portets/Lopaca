@@ -40,6 +40,7 @@ from lopaca_project_libraries import (
     PROJECT_LIBRARY_LANGUAGES,
     MissingProjectToolError,
     install_project_libraries,
+    project_dependency_heading,
 )
 from lopaca_rag import (
     ARCHIVE_SUFFIXES,
@@ -364,7 +365,10 @@ ADD_LIBRARIES_TOOL = _tool(
     "manifest first and use the result to finish the project's setup. For local source in "
     "documents/, inspect its layout and use copy_files if it can be used as-is. Python uses "
     "projects/.venv, reuses matching system packages, and installs prebuilt wheels. "
-    "Use Maven coordinates for Java and Kotlin, NuGet package names for .NET, Pub packages for "
+    "Use group:artifact:version for Maven and Gradle (Java or Kotlin). Use language=gradle "
+    "to choose Gradle explicitly. For a new Swift project use owner/repo@version:Product and "
+    "put the executable source in Sources/App/main.swift. Lopaca generates Package.swift. "
+    "Use NuGet package names for .NET, Pub packages for "
     "Dart and Flutter, gems for Ruby, and Conan names or name/version for C and C++. Existing "
     "vcpkg projects use port names when vcpkg is installed. Use any returned configure_command "
     "or run_with to prepare a runnable command button. Use returned package names, imported "
@@ -379,7 +383,8 @@ ADD_LIBRARIES_TOOL = _tool(
         },
         "packages": {
             "type": "array", "minItems": 1, "items": {"type": "string"},
-            "description": "Example formats: Maven group:artifact:version, NuGet name@version, "
+            "description": "Example formats: Maven or Gradle group:artifact:version, "
+            "Swift apple/swift-argument-parser@1.6.1:ArgumentParser, NuGet name@version, "
             "Ruby gem@version, Dart or Flutter name:version, Conan name/version, vcpkg port-name.",
         },
     },
@@ -595,18 +600,24 @@ class DocumentFiles:
         limit = archive_size_limit(suffix) if suffix in ARCHIVE_SUFFIXES else 2 * 1024 * 1024
         if suffix == ".pdf":
             limit = PDF_SIZE_LIMIT
+        warnings = []
         with self._open_file(name) as (stream, size):
             if limit is not None and size > limit:
                 raise ValueError(f"File exceeds the {limit // (1024 * 1024)} MiB limit.")
             if suffix in ARCHIVE_SUFFIXES or suffix == ".pdf":
                 # Let seekable readers work without copying the whole file into memory.
-                result = read_document_stream(stream, suffix=suffix)
+                result = read_document_stream(
+                    stream, suffix=suffix,
+                    on_warning=warnings.append if suffix == ".pdf" else None,
+                )
             else:
                 data = stream.read(limit + 1)
                 if len(data) > limit:
                     raise ValueError(f"File exceeds the {limit // (1024 * 1024)} MiB limit.")
                 result = read_document_stream(io.BytesIO(data), suffix=suffix)
         if result is None:
+            if warnings:
+                raise warnings[0]
             if suffix == ".pdf":
                 raise ValueError(
                     "No searchable PDF text is available. Use view_pdf_page to inspect a scan "
@@ -861,7 +872,8 @@ class ChatFiles:
                     self.chat_folder.absolute() / "projects", language, packages,
                     before_manifest=lambda name: self._back_up_library_manifest(folder, name),
                 ))
-        except MissingProjectToolError:
+        except MissingProjectToolError as exc:
+            exc.heading = project_dependency_heading(language)
             raise
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             result["error"] = str(exc)
@@ -1351,6 +1363,17 @@ class ChatFiles:
         return result
 
 
+def retry_with_dependency_setup(operation, offer):
+    try:
+        return operation()
+    except MissingDependencyError as exc:
+        if offer is None:
+            raise
+        if failure := offer(exc):
+            raise ValueError(f"{exc} {failure}") from exc
+    return operation()
+
+
 def handle_tool_call(
     call, files=None, *, allow_project_writes=False, on_missing_dependency=None, web_search=None,
     fallback_to_knowledge=True,
@@ -1386,12 +1409,18 @@ def handle_tool_call(
             raise ValueError("Tool arguments must be a JSON object.")
         if name == "search_files":
             arguments["fallback_to_knowledge"] = fallback_to_knowledge
-        return json.dumps(
-            handlers[name](**arguments), ensure_ascii=name not in {"review_file", "search_web"}
-        )
+
+        def invoke():
+            if (
+                name in PROJECT_WRITE_TOOL_NAMES and callable(allow_project_writes)
+                and not allow_project_writes()
+            ):
+                raise ValueError(f"Unknown or unavailable tool: {name}.")
+            return handlers[name](**arguments)
+
+        output = retry_with_dependency_setup(invoke, on_missing_dependency)
+        return json.dumps(output, ensure_ascii=name not in {"review_file", "search_web"})
     except (OSError, ValueError, TypeError) as exc:
-        if on_missing_dependency and isinstance(exc, MissingDependencyError):
-            on_missing_dependency(exc)
         return json.dumps({"error": str(exc)})
 
 

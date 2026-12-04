@@ -9,6 +9,8 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import unquote, urlsplit
 
+from lopaca_platforms import MissingDependencyError
+
 IMAGE_SIZE_LIMIT = 16 * 1024 * 1024
 _PDFIUM_LOCK = Lock()
 _PDF_PAGE_REFERENCE = re.compile(r"(.+\.pdf)#page=([1-9][0-9]{0,8})\Z", re.IGNORECASE)
@@ -152,9 +154,9 @@ def pdf_page_reference(path):
     return (match[1], int(match[2])) if match else None
 
 
-class MissingPdfRendererError(ValueError):
-    def __init__(self):
-        super().__init__("Install Lopaca Optional Features to view PDF pages.")
+class MissingPdfRendererError(MissingDependencyError):
+    def __init__(self, package="pypdfium2"):
+        super().__init__(f"Viewing PDF pages requires {package}.", python_package=package)
 
 
 def pdf_page_image(source, number):
@@ -186,6 +188,6 @@ def pdf_page_image(source, number):
                         image.save(output, format="PNG", compress_level=1)
                         return "image/png", output.getvalue()
         except ImportError as exc:
-            raise MissingPdfRendererError() from exc
+            raise MissingPdfRendererError("Pillow") from exc
         except pdfium.PdfiumError as exc:
             raise ValueError(f"Could not open PDF: {exc}") from exc

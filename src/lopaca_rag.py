@@ -427,7 +427,8 @@ class MissingDocumentLibraryError(MissingDocumentDependencyError):
     def __init__(self, suffix, package):
         super().__init__(
             f"Warning: {suffix} files require the {package} library. "
-            "Install it and restart Lopaca to process these files."
+            "Install it to process these files.",
+            python_package=package.split()[0],
         )
 
 
@@ -612,6 +613,7 @@ def read_pdf_page_text(source, number):
         raise MissingDocumentDependencyError(
             "Reading scanned PDF text requires OCRmyPDF and Tesseract.",
             system_dependency=SystemDependency.TESSERACT if not shutil.which("tesseract") else None,
+            python_package="ocrmypdf" if not importlib.util.find_spec("ocrmypdf") else None,
         )
     pages = {}
     try:

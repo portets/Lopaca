@@ -11,13 +11,13 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import closing, suppress
+from functools import partial
 from http.client import HTTPException
 from itertools import accumulate
 from pathlib import Path
 
 from lopaca_agentic import (
     FILE_TOOLS,
-    PROJECT_WRITE_TOOL_NAMES,
     PROJECT_WRITE_TOOLS,
     RUNTIME_TOOLS,
     SEARCH_WEB_TOOL,
@@ -25,10 +25,10 @@ from lopaca_agentic import (
     VIEW_PDF_PAGE_TOOL,
     ChatFiles,
     handle_tool_call,
+    retry_with_dependency_setup,
 )
 from lopaca_images import MissingPdfRendererError, pdf_page_reference
 from lopaca_memory import VIEW_MEMORIES_TOOL, _fence_after, excessive_hidden_reply, memory_review
-from lopaca_platforms import MissingDependencyError
 from lopaca_rag import (
     DOCUMENT_QUESTIONS_INSTRUCTION,
     QUERY_EXPANSION_GRAMMAR,
@@ -787,13 +787,22 @@ class LlamaClient:
         web_vector_rank=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
-        warned_dependencies = set()
+        dependency_outcomes = {}
 
-        def warn_tool_dependency(error):
-            message = str(error)
-            if on_tool_dependency is not None and message not in warned_dependencies:
-                warned_dependencies.add(message)
-                on_tool_dependency(error)
+        def resolve_tool_dependency(error):
+            key = (error.system_dependency, error.python_package)
+            if key == (None, None):
+                key = str(error)
+            if key in dependency_outcomes:
+                return dependency_outcomes[key] or "The dependency is still unavailable."
+            outcome = on_tool_dependency(error)
+            dependency_outcomes[key] = outcome
+            return outcome
+
+        offer_dependency = resolve_tool_dependency if on_tool_dependency else None
+
+        def ocr_ready():
+            return pdf_ocr() if callable(pdf_ocr) else pdf_ocr
 
         with closing(_DebugCapture()) as self._capture:
             self._capture.write("start", server_url=self.settings.server_url)
@@ -834,13 +843,39 @@ class LlamaClient:
             def available_tools():
                 memories = bool(memory_view and (can_view_memories is None or can_view_memories()))
                 return chat_tools(
-                    files=files, vision=vision, pdf_pages=pdf_pages or pdf_ocr,
+                    files=files, vision=vision, pdf_pages=pdf_pages or ocr_ready(),
                     memories=memories,
                     project_writes=bool(can_write_projects and can_write_projects()),
                     knowledge=knowledge_tools() if callable(knowledge_tools) else knowledge_tools,
                     archive=archive_tools,
                     web_search=bool(web_search.remaining and web_enabled()),
                 )
+
+            def view_tool_file(name, arguments):
+                nonlocal vision
+                path = arguments["path"]
+                if name == "view_image":
+                    return {"path": path}, files.view_image(path)
+                number = arguments["page"]
+                if (
+                    not isinstance(path, str) or not path.lower().endswith(".pdf")
+                    or type(number) is not int or not 1 <= number <= 999_999_999
+                ):
+                    raise ValueError("Choose a PDF path and a positive page number.")
+                image = None
+                if pdf_pages:
+                    try:
+                        image = files.view_image(f"{path}#page={number}")
+                    except MissingPdfRendererError:
+                        if not ocr_ready():
+                            raise
+                if image and not vision:
+                    vision = bool(enable_pdf_vision and enable_pdf_vision())
+                page = {"path": path, "page": number}
+                if image and vision:
+                    return page, image
+                page["text"] = files.pdf_page_text(path, number)
+                return page, None
 
             # Schema validation checks call shape. Dispatch separately enforces current access.
             schemas = chat_tools(files=files is not None, memories=True, vision=True,
@@ -946,46 +981,17 @@ class LlamaClient:
                     name = call["function"]["name"]
                     if files is not None and (
                         (name == "view_image" and vision)
-                        or (name == "view_pdf_page" and (pdf_pages or pdf_ocr))
+                        or (name == "view_pdf_page" and (pdf_pages or ocr_ready()))
                     ):
                         try:
                             arguments = json.loads(call["function"]["arguments"])
-                            path = arguments["path"]
-                            if name == "view_pdf_page":
-                                number = arguments["page"]
-                                if (
-                                    not isinstance(path, str) or not path.lower().endswith(".pdf")
-                                    or type(number) is not int or not 1 <= number <= 999_999_999
-                                ):
-                                    raise ValueError(
-                                        "Choose a PDF path and a positive page number."
-                                    )
-                                image = None
-                                if pdf_pages:
-                                    try:
-                                        image = files.view_image(f"{path}#page={number}")
-                                    except MissingPdfRendererError:
-                                        if not pdf_ocr:
-                                            raise
-                                if image and not vision:
-                                    vision = bool(enable_pdf_vision and enable_pdf_vision())
-                                page = {"path": path, "page": number}
-                                if not image or not vision:
-                                    if not pdf_ocr:
-                                        raise ValueError("Vision could not be loaded.")
-                                    image = None
-                                    page["text"] = files.pdf_page_text(path, number)
-                                output = json.dumps(page)
-                            else:
-                                image = files.view_image(path)
-                                output = json.dumps({"path": path})
+                            result, image = retry_with_dependency_setup(
+                                partial(view_tool_file, name, arguments), offer_dependency,
+                            )
+                            output = json.dumps(result)
                             if image:
                                 tool_message["image_parts"] = [_image_part(*image)]
                         except (KeyError, OSError, ValueError, TypeError) as exc:
-                            if isinstance(
-                                exc, (MissingPdfRendererError, MissingDependencyError)
-                            ):
-                                warn_tool_dependency(exc)
                             output = json.dumps({"error": f"Could not inspect file: {exc}"})
                     elif name == "view_memories" and memory_view is not None and (
                         can_view_memories is None or can_view_memories()
@@ -995,11 +1001,9 @@ class LlamaClient:
                         except Exception as exc:
                             output = json.dumps({"error": f"Could not read memories: {exc}"})
                     else:
-                        enabled = (name in PROJECT_WRITE_TOOL_NAMES
-                                   and can_write_projects is not None and can_write_projects())
                         output = handle_tool_call(
-                            call, files, allow_project_writes=enabled,
-                            on_missing_dependency=warn_tool_dependency,
+                            call, files, allow_project_writes=can_write_projects,
+                            on_missing_dependency=offer_dependency,
                             fallback_to_knowledge=web_search.remaining,
                             web_search=(
                                 web_search if name == "search_web" and web_enabled() else None

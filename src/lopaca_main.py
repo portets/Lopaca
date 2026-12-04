@@ -67,9 +67,16 @@ from lopaca_optional_features import (
     launch_with_optional_python,
     optional_features_ready,
     optional_python,
+    prepare_optional_uv,
 )
 from lopaca_packs import load_catalog, optional_numpy, pack_update_available
-from lopaca_platforms import MissingDependencyError, install_system_dependencies
+from lopaca_platforms import (
+    MissingDependencyError,
+    SystemDependency,
+    install_system_dependencies,
+    setup_rust_toolchain,
+    system_dependency_available,
+)
 from lopaca_rag import (
     DocumentIndexer,
     MissingDocumentLibraryError,
@@ -128,6 +135,7 @@ from lopaca_web import (
 )
 
 CUSTOM_MODEL_FILE_KINDS = ("executable", "model", "mmproj")
+_DEPENDENCY_SETUP_WAIT_SECONDS = 900
 
 
 @dataclass(frozen=True)
@@ -785,14 +793,17 @@ class ChatController:
             self.view.notify(f"Could not save system dependency setup status: {exc}")
 
     def download_optional_features(
-        self, *, python_features=True, system_dependencies=None, dependency=None, on_installed=None,
+        self, *, python_features=True, system_dependencies=None, dependency=None,
+        python_package=None, on_installed=None, on_complete=None,
     ):
         stopped = self._model_file_stop.is_set
         if self.optional_features_stage:
             return True
         if stopped():
             return False
-        python_features = python_features and not self.optional_features_installed()
+        python_features = bool(python_package) or (
+            python_features and not self.optional_features_installed()
+        )
         if system_dependencies is not None:
             self._set_system_dependencies_pending(system_dependencies)
         if not (python_features or system_dependencies or dependency):
@@ -820,20 +831,38 @@ class ChatController:
             if pending is not None:
                 self._pending_default_setup = None
                 self.download_default_model(reconfigure=pending)
+            if on_complete is not None:
+                failure = system_error or (str(python_error) if python_error else None)
+                on_complete(failure)
+                if failure:
+                    self.view.notify("Dependency setup did not complete.")
+                    return
             if system_error:
                 self.view.show_dependency_warning(
                     "Could not install system dependencies",
                     MissingDependencyError(system_error, system_dependency=dependency),
                     on_installed=on_installed,
                 )
-            elif dependency:
+            elif dependency and not python_features:
                 self.view.notify(f"{dependency.value} installed.")
                 if on_installed:
                     on_installed()
             if python_error:
+                message = str(python_error)
                 if not active and optional_python(folder):
-                    python_error += "\n\nRestart Lopaca to load the installed packages."
-                self.view._show_alert("Could not install some optional features", python_error)
+                    message += "\n\nRestart Lopaca to load the installed packages."
+                dep = getattr(python_error, "system_dependency", None)
+                self.view.show_dependency_warning(
+                    "Could not install some optional features",
+                    MissingDependencyError(message, system_dependency=dep),
+                    on_installed=lambda: self.download_optional_features(
+                        python_package=python_package, on_installed=on_installed,
+                    ),
+                )
+            elif python_package:
+                self.view.notify(f"{python_package} installed.")
+                if on_installed:
+                    on_installed()
             elif python_features and self.optional_features_installed():
                 self.view.notify(
                     "Optional features installed."
@@ -843,24 +872,36 @@ class ChatController:
 
         def run():
             system_error = python_error = None
+            progress = partial(self.view.dispatch, set_stage)
+            uv = (
+                prepare_optional_uv(self.store.root.parent, stopped, progress)
+                if python_features else None
+            )
             if system_dependencies or dependency:
+                progress("Installing")
                 try:
                     if dependency:
                         install_system_dependencies(stopped, (dependency,))
+                        if dependency in {
+                            SystemDependency.RUSTUP_FIRST_INSTALL, SystemDependency.RUSTUP_EXISTING,
+                        }:
+                            setup_rust_toolchain(stopped)
                     else:
-                        install_system_dependencies(stopped)
-                except (OSError, RuntimeError) as exc:
+                        install_system_dependencies(
+                            stopped, python_bootstrap=python_features and not uv,
+                        )
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     logging.warning("System dependency setup failed: %s", exc)
                     system_error = str(exc)
-            if python_features and not stopped():
+            if python_features and not stopped() and (on_complete is None or not system_error):
                 try:
                     install_optional_features(
                         self.store.root.parent, stopped,
-                        lambda stage: self.view.dispatch(set_stage, stage),
+                        progress, uv=uv, python_package=python_package,
                     )
                 except Exception as exc:
                     logging.exception("Optional feature setup failed")
-                    python_error = str(exc)
+                    python_error = exc
             if not stopped():
                 self.view.dispatch(finish, system_error, python_error)
 
@@ -2745,7 +2786,7 @@ class ChatController:
 
     def _add_documents(self, paths, chat_id):
         supported, skipped = [], []
-        missing = set()
+        missing = {}
         destination = self.store.documents(chat_id)
         reserved = set()
         for path in map(Path, paths):
@@ -2776,7 +2817,7 @@ class ChatController:
                     else:
                         supported.append((item, relative))
                 except MissingDocumentLibraryError as exc:
-                    missing.add(str(exc))
+                    missing.setdefault(str(exc), exc)
         copied = []
         if supported:
             try:
@@ -2785,9 +2826,9 @@ class ChatController:
                 self.view.dispatch(self.view.notify, f"Could not add documents: {exc}")
         if copied:
             self._documents_added(destination)
-        if missing:
+        for message in sorted(missing):
             self.view.dispatch(
-                self.view._show_alert, "Document libraries required", "\n\n".join(sorted(missing))
+                self.view.show_dependency_warning, "Document library required", missing[message],
             )
         if skipped:
             self.view.dispatch(self.view.show_document_warning, skipped)
@@ -3502,7 +3543,7 @@ class ChatController:
             expand_context=self._generation_expanding,
             image_paths=images,
             pdf_pages=self._pdf_vision_available(),
-            pdf_ocr=pdf_ocr_available(),
+            pdf_ocr=pdf_ocr_available,
             knowledge_tools=self._knowledge_tools_available,
             archive_tools=bool(generation_settings.get("context_start")),
             enable_pdf_vision=lambda: self._enable_pdf_vision(chat_id),
@@ -3510,9 +3551,7 @@ class ChatController:
             can_view_memories=memories_enabled,
             can_search_web=lambda: self.get_chat_settings(chat_id)["web_search"] is True,
             web_vector_rank=embeddings.rank_web if embeddings else None,
-            on_tool_dependency=lambda error: self.view.dispatch(
-                self.view.show_dependency_warning, "Dependency required", error,
-            ),
+            on_tool_dependency=self._install_tool_dependency,
         )
         finished_at = time.time()
         self._generation_answer_complete = not error and not self.stop_requested
@@ -3609,6 +3648,41 @@ class ChatController:
     def _set_context_processing(self, active):
         self._condensing_context = active
         self.view.dispatch(self.view.set_context_processing, active)
+
+    def _install_tool_dependency(self, error):
+        heading = error.heading or "Dependency required"
+        if error.system_dependency and not system_dependency_available(error.system_dependency):
+            warning = MissingDependencyError(str(error), python_package=error.python_package)
+            warning.heading = error.heading
+            error = warning
+        completion = Future()
+        deadline = time.monotonic() + _DEPENDENCY_SETUP_WAIT_SECONDS
+        status = "Waiting for dependency setup"
+
+        def cancel_prompt():
+            completion.cancel()
+
+        self.view.dispatch(self.view.set_model_activity, status)
+        self.view.dispatch(partial(
+            self.view.show_dependency_warning, heading, error,
+            completion=completion,
+        ))
+        try:
+            while not self.stop_requested and not self._model_file_stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "Waiting for dependency setup timed out."
+                try:
+                    failure = completion.result(timeout=min(0.2, remaining))
+                except TimeoutError:
+                    continue
+                if not self.stop_requested and not self._model_file_stop.is_set():
+                    return failure
+            return "Dependency setup was interrupted."
+        finally:
+            if not completion.done():
+                self.view.dispatch(cancel_prompt)
+            self.view.dispatch(self.view.set_model_activity, status, False)
 
     def _update_inference_stats(self, context_used, tokens_per_second):
         if context_used is not None:

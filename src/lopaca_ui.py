@@ -30,7 +30,7 @@ from lopaca_model_server import (
     SERVER_FIELDS,
     server_parameters,
 )
-from lopaca_platforms import system_dependencies_supported
+from lopaca_platforms import system_dependencies_supported, system_dependency_packages
 from lopaca_server_builds import (
     BACKEND_LABELS,
     cached_server_config,
@@ -2957,30 +2957,69 @@ class ChatWindow(Adw.ApplicationWindow):
     def _show_alert(self, heading, body):
         self._closeable_alert(heading, body).present(self)
 
-    def show_dependency_warning(self, heading, error, *, on_installed=None):
-        dependency = getattr(error, "system_dependency", None)
-        if dependency is None or not system_dependencies_supported():
-            self._show_alert(heading, str(error))
+    def show_dependency_warning(self, heading, error, *, on_installed=None, completion=None):
+        if completion is not None and completion.done():
             return
 
-        alert = Adw.AlertDialog(heading=heading, body=str(error))
+        def finish(failure):
+            if completion is not None and not completion.done():
+                completion.set_result(failure)
+
+        dependency = getattr(error, "system_dependency", None)
+        python_package = getattr(error, "python_package", None)
+        packages = system_dependency_packages(dependency) if dependency else ()
+        if not packages:
+            dependency = None
+        if dependency is None and not python_package:
+            self._show_alert(heading, str(error))
+            finish("Automatic installation is unavailable.")
+            return
+
+        body = str(error)
+        if packages:
+            body += "\n\nSystem packages: " + ", ".join(packages)
+        if packages and python_package:
+            body += f"\nLopaca optional package: {python_package}"
+        alert = Adw.AlertDialog(heading=heading, body=body)
         alert.add_response("cancel", "Cancel")
         alert.add_response("yes", "Yes")
         alert.set_default_response("cancel")
         alert.set_close_response("cancel")
-        install = self._system_dependencies_check(f"Install {dependency.value}?", True)
+        if getattr(error, "heading", None):
+            label = "Install necessary packages?"
+        elif dependency:
+            label = f"Install {dependency.value}?"
+        else:
+            label = f"Install {python_package}?"
+        install = (
+            self._system_dependencies_check(label, True) if dependency
+            else Gtk.CheckButton(label=label, active=True)
+        )
         alert.set_extra_child(install)
 
         def chosen(alert, result):
+            if completion is not None and completion.done():
+                return
             if alert.choose_finish(result) != "yes" or not install.get_active():
+                finish("Dependency installation was skipped.")
                 return
             if self.controller.optional_features_stage:
                 self.notify("A dependency installation is already in progress.")
+                finish("Another dependency installation is already in progress.")
                 return
-            self.controller.download_optional_features(
-                python_features=False, dependency=dependency, on_installed=on_installed,
+            started = self.controller.download_optional_features(
+                python_features=False, dependency=dependency, python_package=python_package,
+                on_installed=on_installed, on_complete=finish if completion is not None else None,
             )
+            if not started:
+                finish("Dependency installation could not start.")
 
+        if completion is not None:
+            def dismiss_if_cancelled(result):
+                if result.cancelled():
+                    alert.force_close()
+
+            completion.add_done_callback(dismiss_if_cancelled)
         alert.choose(self, None, chosen)
 
     def update_first_launch(self):

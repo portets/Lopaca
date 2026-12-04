@@ -15,6 +15,7 @@ from shutil import which
 from tarfile import TarError
 from tempfile import TemporaryDirectory
 
+from lopaca_platforms import MissingDependencyError, SystemDependency
 from lopaca_rag import _OPTIONAL_COMPRESSION_LIBRARIES, DOCUMENT_LIBRARIES
 from lopaca_server_builds import _extract, _server_arch
 from lopaca_web import download_verified_file
@@ -37,6 +38,7 @@ _OPTIONAL_REQUIREMENTS = (
         "huggingface_hub": "huggingface_hub>=1.0",
         "ocrmypdf": "ocrmypdf>=17",
         "pypdfium2": "pypdfium2",
+        "PIL": "Pillow",
         "numpy": "numpy",
         "conan": "conan>=2",
         "ddgs": "ddgs>=9.16.1",
@@ -129,7 +131,7 @@ def _install_uv(folder, stopped):
     root = f"uv-{architecture}-unknown-linux-gnu"
     tools = folder / "tools"
     uv = tools / "uv"
-    if uv.is_file():
+    if os.access(uv, os.X_OK):
         return uv
     tools.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=tools, prefix=".uv-") as staging:
@@ -161,50 +163,87 @@ def _run(command):
     return result.stdout
 
 
-def install_optional_features(folder, stopped, progress):
-    if optional_features_ready(folder):
-        return
+_UV_SETUP_ERRORS = (OSError, ValueError, RuntimeError, HTTPException, TarError,
+                    subprocess.TimeoutExpired)
+
+
+def _create_uv_environment(uv, environment, progress):
+    progress("Installing")
+    _run([
+        uv, "venv", "--no-python-downloads", "--allow-existing",
+        "--python", str(Path(sys.executable).resolve()), "--system-site-packages",
+        str(environment),
+    ])
+
+
+def prepare_optional_uv(folder, stopped, progress):
     if stopped():
+        return None
+    environment = folder / ".venv"
+    if uv := which("uv"):
+        try:
+            _create_uv_environment(uv, environment, progress)
+            return uv
+        except _UV_SETUP_ERRORS:
+            logging.debug("Could not use system uv.", exc_info=True)
+    if stopped():
+        return None
+    try:
+        if not os.access(folder / "tools" / "uv", os.X_OK):
+            progress("Downloading")
+        uv = str(_install_uv(folder, stopped))
+        if not stopped():
+            _create_uv_environment(uv, environment, progress)
+            return uv
+    except _UV_SETUP_ERRORS:
+        logging.debug("Could not prepare Lopaca's uv binary.", exc_info=True)
+    return None
+
+
+def install_optional_features(folder, stopped, progress, *, uv, python_package=None):
+    if stopped() or (not python_package and optional_features_ready(folder)):
         return
     environment = folder / ".venv"
     python = environment / "bin" / "python"
     system_python = str(Path(sys.executable).resolve())
-    cached_uv = folder / "tools" / "uv"
-    uv = str(cached_uv) if os.access(cached_uv, os.X_OK) else which("uv")
-    try:
-        if not uv:
-            progress("Downloading")
-            uv = str(_install_uv(folder, stopped))
-        if stopped():
-            return
-        progress("Installing")
-        _run(
-            [
-                uv,
-                "venv",
-                "--no-python-downloads",
-                "--allow-existing",
-                "--python",
-                system_python,
-                "--system-site-packages",
-                str(environment),
-            ]
-        )
-    except (OSError, ValueError, RuntimeError, HTTPException, TarError, subprocess.TimeoutExpired):
-        if stopped():
-            return
-        logging.debug("uv setup failed. Using system Python and pip.", exc_info=True)
-        progress("Installing")
-        _run([system_python, "-m", "venv", "--system-site-packages", str(environment)])
-        installer = [str(python), "-m", "pip", "install"]
-    else:
+    if not uv and (system_uv := which("uv")):
+        try:
+            _create_uv_environment(system_uv, environment, progress)
+            uv = system_uv
+        except _UV_SETUP_ERRORS:
+            logging.debug("Could not use system uv. Trying Python venv.", exc_info=True)
+    if uv:
         installer = [uv, "pip", "install", "--python", str(python)]
+    else:
+        if stopped():
+            return
+        progress("Installing")
+        try:
+            _run([system_python, "-m", "venv", "--system-site-packages", str(environment)])
+        except RuntimeError as exc:
+            if "ensurepip is not available" in str(exc) or "No module named venv" in str(exc):
+                raise MissingDependencyError(
+                    "Python virtual environment support is needed to install optional packages.",
+                    system_dependency=SystemDependency.PYTHON_VENV,
+                    python_package=python_package,
+                ) from exc
+            raise
+        installer = [str(python), "-m", "pip", "install"]
     if stopped():
         return
     probe = [str(python), "-c", _PROBE, json.dumps(_OPTIONAL_REQUIREMENTS)]
     missing = json.loads(_run(probe).splitlines()[-1])
-    if missing:
-        requirements = [_OPTIONAL_REQUIREMENTS[name] for name in missing]
+    wanted = (
+        {name for name, requirement in _OPTIONAL_REQUIREMENTS.items()
+         if requirement.partition(">=")[0].casefold() == python_package.casefold()}
+        if python_package else _OPTIONAL_REQUIREMENTS.keys()
+    )
+    if python_package == "pypdfium2":
+        wanted.add("PIL")
+    if not wanted:
+        raise ValueError(f"{python_package} is unavailable through Lopaca's optional installer.")
+    if wanted.intersection(missing):
+        requirements = [_OPTIONAL_REQUIREMENTS[name] for name in missing if name in wanted]
         # Try wheels first, with an exception for pure-Python odfpy.
         wheel_installer = [*installer, "--only-binary=:all:", "--no-binary=odfpy"]
         try:
@@ -213,6 +252,8 @@ def install_optional_features(folder, stopped, progress):
             logging.debug("Optional package batch failed: %s", exc)
             retries = (wheel_installer, installer) if which("gcc") else (wheel_installer,)
             for name in json.loads(_run(probe).splitlines()[-1]):
+                if name not in wanted:
+                    continue
                 requirement = _OPTIONAL_REQUIREMENTS[name]
                 for command in retries:
                     if stopped():
@@ -239,12 +280,15 @@ def install_optional_features(folder, stopped, progress):
     # Allow the app and the downloader to use a working partial installation.
     if len(missing) < len(_OPTIONAL_REQUIREMENTS):
         (environment / ".lopaca-ready").write_text("partial" if missing else _READY_VERSION)
-    if missing:
-        unavailable = ", ".join(_OPTIONAL_REQUIREMENTS[name] for name in missing)
+    if wanted.intersection(missing):
+        unavailable = ", ".join(_OPTIONAL_REQUIREMENTS[name] for name in missing if name in wanted)
         retry = "Retry in Settings later."
+        dependency = None
         if not which("gcc"):
             retry = "Install GCC and retry in Settings to allow building packages from source."
-        raise RuntimeError(
+            dependency = SystemDependency.PYTHON_BUILD_TOOLS
+        raise MissingDependencyError(
             f"Could not install these packages for Python {sys.version_info.major}."
-            f"{sys.version_info.minor}: {unavailable}. {retry}"
+            f"{sys.version_info.minor}: {unavailable}. {retry}",
+            system_dependency=dependency, python_package=python_package if dependency else None,
         )

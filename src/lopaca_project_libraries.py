@@ -16,7 +16,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from xml.etree import ElementTree as ET
 
-from lopaca_platforms import MissingDependencyError, SystemDependency
+from lopaca_platforms import (
+    MissingDependencyError,
+    SystemDependency,
+    project_system_dependency,
+    rust_executable,
+)
 from lopaca_settings import APP_DIR
 
 _PYTHON = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:==[A-Za-z0-9][A-Za-z0-9_.!+-]*)?")
@@ -29,6 +34,8 @@ _PACKAGE_ID = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 _VERSION = r"[0-9][A-Za-z0-9.+_-]*"
 _NUGET = re.compile(rf"{_PACKAGE_ID}(?:@{_VERSION})?")
 _MAVEN = re.compile(rf"{_PACKAGE_ID}:{_PACKAGE_ID}:{_VERSION}")
+_SWIFT_REPO = r"[A-Za-z0-9_-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*"
+_SWIFT = re.compile(rf"{_SWIFT_REPO}@\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?:{_PACKAGE_ID}")
 _PUB = re.compile(rf"[a-z][a-z0-9_]*(?::\^?{_VERSION})?")
 _GEM = re.compile(rf"{_PACKAGE_ID}(?:@{_VERSION})?")
 _VCPKG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -37,6 +44,17 @@ _CONAN = re.compile(r"[a-z0-9][a-z0-9_.+-]*(?:/[0-9][a-zA-Z0-9_.+-]*)?")
 
 class MissingProjectToolError(MissingDependencyError):
     pass
+
+
+_LANGUAGE_NAMES = {
+    "javascript": "JavaScript", "typescript": "TypeScript", "php": "PHP",
+    "csharp": "C#", "fsharp": "F#", "visual-basic": "Visual Basic .NET",
+    "c": "C", "cpp": "C++",
+}
+
+
+def project_dependency_heading(language):
+    return f"{_LANGUAGE_NAMES.get(language, language.title())} packages not found"
 
 
 def _run(args, stage, *, extra_env=None):
@@ -158,7 +176,8 @@ def _python_environment(project, stage):
                 if "ensurepip is not available" in str(exc) or "No module named venv" in str(exc):
                     raise MissingProjectToolError(
                         "Install your distribution's Python venv package or uv to set up "
-                        "Python project dependencies."
+                        "Python project dependencies.",
+                        system_dependency=project_system_dependency("python"),
                     ) from exc
                 detail = failures[0] + "\n" if failures else ""
                 raise ValueError(f"Could not create the project .venv. {detail}{exc}") from exc
@@ -394,8 +413,10 @@ def _install_rust(project, stage, packages, cargo):
     (stage / "src").mkdir()
     (stage / "src/main.rs").touch()
     env = {"CARGO_HOME": str(stage / ".cargo-home"),
-           "RUSTUP_HOME": str(Path.home() / ".rustup"),
+           "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup"),
            "RUSTUP_AUTO_INSTALL": "0"}
+    if not shutil.which("rustc"):
+        env["PATH"] = os.pathsep.join((str(Path(cargo).parent), os.environ.get("PATH", "")))
     _run([cargo, "add", "--", *packages], stage, extra_env=env)
     _run([cargo, "fetch"], stage, extra_env=env)
     return {
@@ -500,6 +521,10 @@ def _install_nuget(project, stage, packages, dotnet, *, extension):
     candidates = list(project.glob(f"*{extension}"))
     if len(candidates) != 1:
         raise ValueError(f"NuGet setup expects one {extension} project file at the project root.")
+    if not _run([dotnet, "--list-sdks"], stage).strip():
+        raise MissingProjectToolError(
+            "NuGet project setup needs a .NET SDK.", system_dependency=SystemDependency.DOTNET,
+        )
     name = candidates[0].name
     root, ns = _project_xml(project, name, "Project")
     sdk = root.get("Sdk")
@@ -633,12 +658,153 @@ def _install_maven(project, stage, packages, maven):
         maven, "--batch-mode", "--no-transfer-progress", "-gs", "global-settings.xml",
         "-s", "settings.xml", f"-Dmaven.repo.local={stage / '.maven-repository'}",
         "org.apache.maven.plugins:maven-dependency-plugin:3.9.0:resolve",
-    ], stage)
+    ], stage, extra_env=_java_environment())
     _write_xml(stage / name, root)
     return {
         "installed": packages, "manifest": f"projects/{name}",
         "run_with": 'mvn -Dmaven.repo.local="$PWD/.maven-repository"',
     }, (name, ".maven-repository")
+
+
+_GRADLE_BUILDS = ("build.gradle.kts", "build.gradle")
+
+
+def _java_home():
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home and os.access(Path(java_home) / "bin" / "javac", os.X_OK):
+        return java_home
+    return None
+
+
+def _java_environment():
+    java_home = _java_home()
+    return {"JAVA_HOME": java_home} if java_home else None
+
+
+def _java_development_available():
+    return bool(_java_home() or shutil.which("javac"))
+
+
+def _install_gradle(project, stage, packages, gradle):
+    if not _java_development_available():
+        raise MissingProjectToolError(
+            "Gradle needs a Java JDK.", system_dependency=SystemDependency.JAVA,
+        )
+    builds = [name for name in _GRADLE_BUILDS if (project / name).exists()]
+    settings = ("settings.gradle", "settings.gradle.kts")
+    if len(builds) > 1 or (not builds and any((project / name).exists() for name in settings)):
+        raise ValueError(
+            "Gradle setup needs one root build file with an implementation configuration."
+        )
+    if any(
+        re.search(
+            r'''(?m)^\s*include(?:Build)?\s*(?:\(|["'])''', _read_project_file(project, name),
+        )
+        for name in settings
+    ):
+        raise ValueError("Use an approved Gradle command for a multi-project build.")
+    name = builds[0] if builds else "build.gradle"
+    source = _read_project_file(project, name) if builds else (
+        "plugins { id 'java' }\nrepositories { mavenCentral() }\n"
+    )
+    if "org.jetbrains.kotlin.multiplatform" in source or re.search(
+        r'''\bkotlin\(["']multiplatform["']\)''', source,
+    ):
+        raise ValueError("Use an approved setup for Kotlin Multiplatform source-set dependencies.")
+    declarations = []
+    requested = set()
+    for package in packages:
+        group_artifact, _, version = package.rpartition(":")
+        if group_artifact in requested:
+            raise ValueError(f"Use one Gradle version for {group_artifact}.")
+        requested.add(group_artifact)
+        existing = re.findall(
+            rf'\b(?:implementation\s*\(?|add\(\s*["\']implementation["\']\s*,)'
+            rf'\s*["\']{re.escape(group_artifact)}:([^"\']+)["\']', source,
+        )
+        if existing and existing != [version]:
+            raise ValueError(f"Update the existing Gradle declaration for {group_artifact} first.")
+        if not existing:
+            declarations.append(f'    add("implementation", "{package}")')
+
+    (stage / "settings.gradle").write_text('rootProject.name = "lopaca-dependencies"\n')
+    (stage / "build.gradle").write_text(
+        'plugins { id "java" }\nrepositories { mavenCentral() }\n'
+        'dependencies {\n'
+        + "".join(f'    implementation("{package}")\n' for package in packages)
+        + '}\ntasks.register("lopacaResolve") {\n'
+        '    doLast { configurations.runtimeClasspath.files }\n}\n'
+    )
+    cache = ".lopaca-gradle"
+    _run([gradle, "--no-daemon", "--gradle-user-home", str(stage / cache), "lopacaResolve"], stage,
+         extra_env=_java_environment())
+    if declarations:
+        source = source.rstrip() + "\n\ndependencies {\n" + "\n".join(declarations) + "\n}\n"
+    (stage / name).write_text(source)
+    return {
+        "installed": packages, "manifest": f"projects/{name}",
+        "run_with": f'gradle --gradle-user-home "$PWD/{cache}"',
+    }, (name, cache)
+
+
+def _swift_manifest(packages):
+    requirements, products = {}, []
+    for package in packages:
+        spec, product = package.split(":")
+        repo, version = spec.split("@")
+        identity = repo.rsplit("/", 1)[-1].removesuffix(".git").lower()
+        previous = requirements.setdefault(identity, (repo, version))
+        if previous != (repo, version):
+            raise ValueError(f"Use one Swift repository and version for {identity}.")
+        products.append(f'            .product(name: "{product}", package: "{identity}"),')
+    dependencies = [
+        f'        .package(url: "https://github.com/{repo}", exact: "{version}"),'
+        for repo, version in requirements.values()
+    ]
+    return (
+        "// swift-tools-version: 5.9\n"
+        f"// Lopaca dependencies: {json.dumps(packages)}\n"
+        'import PackageDescription\n\nlet package = Package(\n    name: "App",\n'
+        '    dependencies: [\n' + "\n".join(dependencies) + '\n    ],\n'
+        '    targets: [.executableTarget(name: "App", dependencies: [\n'
+        + "\n".join(products) + '\n    ])]\n)\n'
+    )
+
+
+def _install_swift(project, stage, packages, swift):
+    name = "Package.swift"
+    previous = []
+    if (project / name).exists():
+        source = _read_project_file(project, name)
+        marker = re.search(r"^// Lopaca dependencies: (\[.*\])$", source, re.MULTILINE)
+        if marker:
+            try:
+                previous = json.loads(marker[1])
+            except ValueError:
+                previous = None
+        if not (
+            isinstance(previous, list)
+            and all(isinstance(item, str) and _SWIFT.fullmatch(item) for item in previous)
+            and source == _swift_manifest(previous)
+        ):
+            raise ValueError("This custom Package.swift needs an approved SwiftPM command.")
+    replaced = {_package_name("swift", item) for item in packages}
+    all_packages = [item for item in previous if _package_name("swift", item) not in replaced]
+    all_packages.extend(packages)
+    (stage / name).write_text(_swift_manifest(all_packages))
+    (stage / "Sources" / "App").mkdir(parents=True)
+    (stage / "Sources" / "App" / "main.swift").touch()
+    cache = ".lopaca-swift"
+    _run(
+        [swift, "package", "--scratch-path", str(stage / cache), "--disable-dependency-cache",
+         "resolve"],
+        stage, extra_env={"GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0"},
+    )
+    return {
+        "installed": packages, "manifest": f"projects/{name}",
+        "entry_point": "Sources/App/main.swift",
+        "run_with": f'swift run --scratch-path "$PWD/{cache}" App',
+    }, (name, "Package.resolved", cache)
 
 
 def _install_pub(project, stage, packages, executable):
@@ -664,10 +830,6 @@ _GEM_LINE = re.compile(rf'''gem\s+(['"])({_PACKAGE_ID})\1(?:,\s*(['"])([^'"\n]+)
 
 
 def _install_ruby(project, stage, packages, bundle):
-    if shutil.which("ruby") is None:
-        raise MissingProjectToolError(
-            "Ruby was not found on PATH. Install Ruby to add project gems with Bundler."
-        )
     lines = _read_project_file(project, "Gemfile").splitlines()
     locations = {}
     for index, line in enumerate(lines):
@@ -749,19 +911,20 @@ def _cmake_metadata(folders, root):
 def _install_conan(project, stage, packages):
     optional_conan = APP_DIR / ".venv/bin/conan"
     conan = str(optional_conan) if os.access(optional_conan, os.X_OK) else shutil.which("conan")
+    compiler = shlex.split(os.environ.get("CXX", ""))
+    has_compiler = any(shutil.which(name) for name in (*compiler[:1], "c++", "g++", "clang++"))
+    tools_missing = not has_compiler or not shutil.which("cmake")
     if not conan:
         raise MissingProjectToolError(
-            "Conan 2 is required to add C and C++ libraries. Install Optional Features from "
-            "Lopaca's General settings, or install Conan 2 and put it on PATH. Conan also needs "
-            "a C/C++ compiler such as GCC or Clang."
+            "Conan 2 is required to add C and C++ libraries. It uses a C/C++ compiler and CMake "
+            "when building packages.",
+            system_dependency=project_system_dependency("cpp") if tools_missing else None,
+            python_package="conan",
         )
-    compiler = shlex.split(os.environ.get("CXX", ""))
-    candidates = (*compiler[:1], "c++", "g++", "clang++")
-    if not any(shutil.which(name) for name in candidates):
+    if tools_missing:
         raise MissingProjectToolError(
-            "Conan needs a C/C++ compiler to configure this project and build missing binaries. "
-            "Install GCC or Clang with your distribution's package manager.",
-            system_dependency=SystemDependency.C_COMPILER,
+            "Conan needs a C/C++ compiler and CMake to configure and build these libraries.",
+            system_dependency=project_system_dependency("cpp"),
         )
     requirements = {}
     for package in packages:
@@ -884,6 +1047,8 @@ _LANGUAGES = {
     "visual-basic": (_NUGET, "dotnet", partial(_install_nuget, extension=".vbproj")),
     "java": (_MAVEN, "mvn", _install_maven),
     "kotlin": (_MAVEN, "mvn", _install_maven),
+    "gradle": (_MAVEN, "gradle", _install_gradle),
+    "swift": (_SWIFT, "swift", _install_swift),
     "dart": (_PUB, "dart", _install_pub),
     "flutter": (_PUB, "flutter", _install_pub),
     "ruby": (_GEM, "bundle", _install_ruby),
@@ -891,6 +1056,66 @@ _LANGUAGES = {
     "cpp": (_CONAN, "conan", None),
 }
 PROJECT_LIBRARY_LANGUAGES = tuple(_LANGUAGES)
+
+_PROJECT_RUNTIME_TOOLS = {
+    "npm": ("node",),
+    "composer": ("php",),
+    "bundle": ("ruby",),
+}
+
+
+def _rust_project_executable():
+    cargo, rustc, rustup = (rust_executable(name) for name in ("cargo", "rustc", "rustup"))
+    if rustup:
+        try:
+            proxies = any(path and Path(rustup).samefile(path) for path in (cargo, rustc))
+        except OSError:
+            proxies = True
+        if proxies or not (cargo and rustc):
+            check = subprocess.run(
+                [rustup, "which", "cargo"], cwd="/", stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10,
+            )
+            if check.returncode:
+                raise MissingProjectToolError(
+                    "Rustup needs a configured Rust toolchain with Cargo and rustc.",
+                    system_dependency=SystemDependency.RUSTUP_EXISTING,
+                )
+            if cargo := check.stdout.strip():
+                return cargo
+    if cargo and rustc:
+        return cargo
+    raise MissingProjectToolError(
+        "Project dependency setup needs Cargo and rustc.",
+        system_dependency=(
+            SystemDependency.RUST_DISTRO_TOOLS if cargo or rustc
+            else project_system_dependency("rust")
+        ),
+    )
+
+
+def _project_executable(manager, language):
+    if manager == "cargo":
+        return _rust_project_executable()
+    dependency = project_system_dependency("gradle" if manager == "gradle" else language)
+    tools = _PROJECT_RUNTIME_TOOLS.get(manager, ())
+    executable = shutil.which(manager)
+    missing = [tool for tool in tools if not shutil.which(tool)]
+    if manager == "mvn" and not _java_development_available():
+        missing.append("a Java JDK")
+    if not executable:
+        missing.insert(0, manager)
+    if missing:
+        detail = {
+            "gradle": "Install a supported Gradle release. Ubuntu's Gradle 4.4 package is too old.",
+            "swift": "Install the Swift SDK from swift.org to use Swift Package Manager.",
+            "dart": "Install the Dart SDK to use Pub.",
+            "flutter": "Install the Flutter SDK to use Flutter's Pub tooling.",
+        }.get(manager, "Project dependency setup needs these tools on PATH.")
+        raise MissingProjectToolError(
+            f"Missing {', '.join(missing)}. {detail}", system_dependency=dependency,
+        )
+    return executable
 
 
 _INSTALL_RECORD = ".lopaca-library-installs.json"
@@ -944,8 +1169,11 @@ def _record_install(project, records, key, result, packages, artifacts):
 def _package_name(manager, package):
     if manager == "npm" and package.startswith("@"):
         return "@" + package[1:].split("@", 1)[0]
-    if manager == "mvn":
+    if manager in {"mvn", "gradle"}:
         return package.rsplit(":", 1)[0]
+    if manager == "swift":
+        repo, suffix = package.split("@")
+        return f"{repo.casefold()}:{suffix.split(':', 1)[1]}"
     name = package.split({"conan": "/", "composer": ":", "dart": ":", "flutter": ":"}
                          .get(manager, "@"), 1)[0]
     return name.casefold() if manager == "dotnet" else name
@@ -996,9 +1224,15 @@ def install_project_libraries(project, language, packages, *, before_manifest):
     if language not in _LANGUAGES:
         raise ValueError(f"No package manager supported for {language}.")
     pattern, manager, install = _LANGUAGES[language]
+    if language in {"java", "kotlin"} and any(
+        (project / name).exists() for name in _GRADLE_BUILDS
+    ):
+        manager, install = "gradle", _install_gradle
     if not all(pattern.fullmatch(package) for package in packages):
         detail = {
             "mvn": "Use Maven coordinates like group:artifact:version.",
+            "gradle": "Use Gradle coordinates like group:artifact:version.",
+            "swift": "Use Swift packages like apple/swift-argument-parser@1.6.1:ArgumentParser.",
             "conan": "Use Conan names like fmt or fmt/11.2.0, or port names for vcpkg projects.",
             "dart": "Use Pub package names like http or http:1.2.0.",
             "flutter": "Use Pub package names like http or http:1.2.0.",
@@ -1029,12 +1263,7 @@ def install_project_libraries(project, language, packages, *, before_manifest):
                 return system
             result, artifacts = _install_native(project, stage, pending)
         else:
-            executable = shutil.which(manager)
-            if executable is None:
-                raise MissingProjectToolError(
-                    f"{manager} was not found on PATH. Install it to add project libraries "
-                    "through Lopaca."
-                )
+            executable = _project_executable(manager, language)
             result, artifacts = install(project, stage, pending, executable)
         _publish(stage, project, artifacts, before_manifest)
         if language != "python" and result.get("installed"):
