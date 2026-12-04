@@ -22,7 +22,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Graphene, Gtk, Pango  #
 _image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-image")
 _web_image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-image")
 _REPLY_IMAGE_SIZE = (256, 512)
-_EXPANDED_IMAGE_SIZE = (512, 1024)
+_EXPANDED_IMAGE_SIZE = (1024, 1024)
 _SMALL_IMAGE_EDGE = 64
 
 CODE_BLOCK_PATTERN = re.compile(

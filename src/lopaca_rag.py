@@ -1569,6 +1569,58 @@ def _coherent_results(query, rows, text):
     )
 
 
+def _corroborated_article_passage(db, fts, query, terms, frequencies, total, candidates):
+    """Find one missing query clue backed by related sections of an anchored article."""
+    rare = {term for term in terms if 0 < frequencies[term] <= 32}
+    related = [term for term in terms if term not in rare and 0 < frequencies[term] <= total / 100]
+    if not rare or not related:
+        return None
+    literals = {term: re.sub(r"\W+", "", term) for term in terms}
+    anchors = {literals[term] for term in rare}
+    sources = tuple(dict.fromkeys(
+        source for _, source, _, body, _, _ in candidates.values() if anchors & _literal_terms(body)
+    ))[:8]
+    if not sources:
+        return None
+
+    # Preserve adjacent phrases attested in the pack so the anchor cannot
+    # pull one of their terms into an unrelated sense.
+    phrases = defaultdict(list)
+    words = _TERM.findall(query.casefold())
+    for left, right in itertools.pairwise(words):
+        if left in related and right in related:
+            phrase = f"{left} {right}"
+            if fts.search("body:" + _quote(phrase), 1):
+                phrases[left].append(phrase)
+                phrases[right].append(phrase)
+
+    best, best_sections = None, 1
+    for term in sorted(related, key=frequencies.get)[:3]:
+        expressions = ["body:" + _quote(phrase) for phrase in phrases[term] or [term]]
+        hits = fts.search(" AND ".join(expressions), 12, sources)
+        sections, first = defaultdict(set), {}
+        prominent = set()
+        for hit in hits:
+            row = candidates.get(hit[0]) or db.execute(
+                "SELECT rowid,source,section,body,start_line,end_line "
+                "FROM chunk_content WHERE rowid=?",
+                hit,
+            ).fetchone()
+            _, source, section, body, _, _ = row
+            parent = section.rpartition(" > ")[0]
+            evidence = _literal_terms(body)
+            if " > " not in parent or literals[term] not in evidence or anchors & evidence:
+                continue
+            topic = source, parent
+            sections[topic].add(section)
+            first.setdefault(topic, row)
+            if _TERM.findall(body.casefold()).count(term) >= 2:
+                prominent.add(topic)
+            if topic in prominent and len(sections[topic]) > best_sections:
+                best, best_sections = first[topic], len(sections[topic])
+    return best
+
+
 def _rank(
     connection,
     query,
@@ -1580,6 +1632,7 @@ def _rank(
     split_compounds=False,
     fts=None,
     include_neighbors=True,
+    corroborated_rows=None,
 ):
     terms = _terms(query)
     extra = [term for term in _terms(expansion) if term not in terms]
@@ -1745,6 +1798,16 @@ def _rank(
             tuple(ranks),
         )
     }
+    corroborated = None
+    if require_identifiers and not component_hits:
+        corroborated = _corroborated_article_passage(
+            connection, fts, query, terms, frequencies, total, candidates,
+        )
+        if corroborated:
+            rowid = corroborated[0]
+            candidates[rowid] = corroborated
+            component_hits.add(rowid)
+            ranks.setdefault(rowid, 0.7 / 61)
     matches, file_matches, body_matches = defaultdict(set), defaultdict(set), defaultdict(set)
     rowids = ",".join("?" for _ in candidates)
     for term in weights:
@@ -1778,6 +1841,11 @@ def _rank(
         )
     expansion_weight = sum(weights[term] for term in extra)
     best_rank = max(ranks.values())
+    component_sources = {candidates[rowid][1] for rowid in component_hits if rowid in candidates}
+    article_evidence = defaultdict(set)
+    for _, source, _, body, _, _ in candidates.values():
+        if source in component_sources:
+            article_evidence[source].update(_literal_terms(body))
     scores, covered_terms = {}, {}
     for rowid, source, section, body, _first, _last in candidates.values():
         if not re.sub(r"(?m)^\s*#{1,6}\s+[^\n]*", "", body).strip():
@@ -1832,6 +1900,15 @@ def _rank(
             + 0.15 * ranks[rowid] / best_rank
             + 0.25 * bool(identifiers)
         )
+        if rowid in component_hits:
+            # A corroborated phrase can be in a separate section from the rest of
+            # the query. Use the other text to rank the article, while keeping
+            # passage coverage separate so each part still gets its own excerpt.
+            other_evidence = article_evidence[source] - _literal_terms(body)
+            score += 0.5 * sum(
+                weights[term] for term in content_terms
+                if re.sub(r"\W+", "", term) in other_evidence
+            ) / denominator
         score *= 0.5 + 0.5 * diversity
         if source.lower().endswith(_CODE_SUFFIXES) and _comment_only(body, source):
             score *= 0.25
@@ -1846,7 +1923,8 @@ def _rank(
             scores,
             key=lambda item: (
                 scores[item]
-                + 0.5 * sum(weights[term] for term in covered_terms[item] - used) / denominator,
+                + (1.0 if selected and corroborated and item == corroborated[0] else 0.5)
+                * sum(weights[term] for term in covered_terms[item] - used) / denominator,
                 -item,
             ),
         )
@@ -1874,6 +1952,8 @@ def _rank(
         ):
             continue
         selected.append(row)
+        if corroborated_rows is not None and corroborated and rowid == corroborated[0]:
+            corroborated_rows.add(rowid)
         if require_identifiers:
             # Seeing one section is not evidence for every query term elsewhere in
             # that article. Preserve uncovered identifiers for another component.

@@ -113,6 +113,116 @@ def passage_evidence(body):
     return body
 
 
+_KNOWLEDGE_SOURCE = re.compile(
+    r"^\[Source: Knowledge pack: (knowledge/[^,\n]+), ([^\n]+?), "
+    r"prepared-text lines (\d+)-(\d+), revision [^,\n]+, (https?://[^;\s]+); "
+    r"citation: [^\n]+\]\n",
+    re.MULTILINE,
+)
+_POINTER_LOCATION = re.compile(r" — (knowledge/[^\s]+) \(lines? (\d+)(?:-\d+)?\),")
+_FOLLOWUP_OPENING = re.compile(
+    r"^(?:(?:yes|yeah|and|also)[,\s]+|(?:what|how) about\s+)+", re.IGNORECASE,
+)
+
+
+def knowledge_source_pointers(query, context):
+    """Keep exact evidence from the excerpts that made it into the request."""
+    identifiers = {
+        term for term in _query_literals(query)
+        if any(c.isalpha() for c in term) and any(c.isdigit() for c in term)
+    }
+    query_name = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
+    sources = {}
+    for excerpt in context.split("\n\n---\n\n"):
+        match = _KNOWLEDGE_SOURCE.search(excerpt)
+        if match is None:
+            continue
+        path, title, first, last, url = match.groups()
+        name = " ".join(re.findall(r"\w+", title.casefold()))
+        body = passage_evidence(
+            excerpt[match.end():].removesuffix("\n</lopaca-knowledge-references>").strip()
+        )
+        if not body or path in sources:
+            continue
+        # With an explicit identifier, require it in the source text. Titles
+        # alone can name the right subject while the excerpt covers another one.
+        if identifiers:
+            if not identifiers & _literal_terms(body):
+                continue
+        elif len(_terms(title)) < 2 or f" {name} " not in query_name:
+            continue
+        lines = f"line {first}" if first == last else f"lines {first}-{last}"
+        sources[path] = f"{title} — {path} ({lines}), {url}"
+        if len(sources) == 2:
+            break
+    return list(sources.values())
+
+
+def knowledge_topic_turns(messages):
+    """Keep only the last two completed turn slots, including gaps in grounding."""
+    turns = []
+    for index in range(len(messages) - 2, 0, -1):
+        message = messages[index]
+        if message["role"] != "assistant":
+            continue
+        preceding = messages[index - 1]
+        if preceding["role"] != "user":
+            continue
+        turns.append((message.get("rag_sources", ()), preceding.get("content", "")))
+        if len(turns) == 2:
+            break
+    return turns
+
+
+def _pack_reference(source, metadata, section, first, last):
+    title, url = metadata["title"], metadata["revision_url"]
+    reference = (
+        f"Knowledge pack: {source}, {title}, prepared-text lines {first}-{last}, "
+        f"revision {metadata['revision']}, {url}; citation: Source: [Wikipedia/{title}]({url})"
+    )
+    return reference + f", section: {section}" if section else reference
+
+
+def _scoped_pack_rows(db, source, terms, *, require_all):
+    # Read bounded article text via the source index. The literal matcher also
+    # recognizes adjacent words with spacing removed, e.g. red top / redtop.
+    literals = {re.sub(r"\W+", "", term) for term in terms}
+    rows = db.execute(
+        "SELECT section,body,start_line,end_line FROM chunk_content "
+        "WHERE source=? ORDER BY start_line LIMIT 256", (source,),
+    )
+    for section, body, first, last in rows:
+        matches = literals & _literal_terms(body)
+        if matches and (not require_all or matches == literals):
+            yield section, body, first, last, matches
+
+
+def _bridge_targets(store, db, fts, paragraph, source, *, exact_titles):
+    matches = store._aliases(db, paragraph) if not exact_titles else []
+    if exact_titles:
+        # Only probe phrases beginning with a proper name. General paragraph
+        # n-grams would make a failed bridge more expensive than ordinary search.
+        names = dict.fromkeys(
+            " ".join(re.findall(r"\w+", match[0].casefold()))
+            for match in re.finditer(r"\b[A-Z][\w-]*(?:[ \t]+[\w-]+){1,4}", paragraph)
+        )
+        for name in list(names)[:4]:
+            matches.extend(store._title_matches(db, name, (), fts, exact_only=True))
+    targets = {}
+    for path, _, name in matches:
+        if path == source or not (
+            len(name.split()) >= 2 or (
+                any(c.isdigit() for c in name) and any(c.isalpha() for c in name)
+            )
+        ):
+            continue
+        targets.setdefault(name, set()).add(path)
+    return list(dict.fromkeys(
+        next(iter(paths)) for name, paths in sorted(targets.items(), key=lambda item: -len(item[0]))
+        if len(paths) == 1
+    ))[:3]
+
+
 def _filter_identifier_collisions(query, identifiers, passages):
     """Drop code-only tangents when the requested name and code agree elsewhere."""
     if not identifiers:
@@ -162,7 +272,9 @@ def _format_knowledge_context(rows, max_chars):
         "irrelevant passages entirely, including their trivia and citations. If your answer uses "
         "any of these articles, you MUST include a visible citation for each article used, "
         "even when paraphrasing. Copy the supplied Source: [Wikipedia/article title](revision URL) "
-        "once per article. Cite only articles you used. Omit line numbers unless requested; "
+        "once per article. Cite only articles you used and end after the citations. "
+        "Write citations as Markdown links without a <sources> block. "
+        "Omit line numbers unless requested; "
         "they refer to pack text. Use read_file on knowledge/... for more detail. Table "
         "headings and rows may have separate source spans.\n"
         + context
@@ -554,7 +666,7 @@ class KnowledgeStore:
         return aliases
 
     @staticmethod
-    def _title_matches(db, query, candidates, fts):
+    def _title_matches(db, query, candidates, fts, *, exact_only=False):
         # Search the existing FTS heading index, then verify the complete article title.
         # Unlike general query terms, a single-letter word can be significant inside a title.
         words = re.findall(r"\w+", query.casefold())[:48]
@@ -593,6 +705,8 @@ class KnowledgeStore:
                         if title_key(title) == title_key(normalized):
                             matches[source] = (source, title, normalized)
                 found.update(matches)
+        if exact_only:
+            return list(found.values())
         if not found:
             for source in dict.fromkeys(row[1] for row in candidates):
                 row = db.execute(
@@ -736,6 +850,7 @@ class KnowledgeStore:
     def context(
         self, query, settings, expand=None, previous_queries=(), memory_rows=(), _rows=False,
         *, semantic_query=None, semantic_scores=None, semantic_budget=16000,
+        corroborated_keys=None,
     ):
         if not self.path.exists():
             return [] if _rows else ""
@@ -746,9 +861,10 @@ class KnowledgeStore:
             expansion = expand(query) if expand else ""
             db.execute("BEGIN")
             fts = _FTSQueries(db)
+            corroborated_rows = set()
             ranked = _rank(
                 db, query, expansion, settings, require_identifiers=True, split_compounds=True,
-                fts=fts,
+                fts=fts, corroborated_rows=corroborated_rows,
             )
             # Only query-specific casual memories become search clues; always-present core
             # memories would otherwise pull personal-topic articles into unrelated answers.
@@ -953,15 +1069,10 @@ class KnowledgeStore:
                         "SELECT metadata FROM articles WHERE source=?", (source,)
                     ).fetchone()[0]
                 )
-                reference = (
-                    f"Knowledge pack: {source}, {metadata['title']}, "
-                    f"prepared-text lines {first}-{last}, "
-                    f"revision {metadata['revision']}, {metadata['revision_url']}; "
-                    f"citation: Source: [Wikipedia/{metadata['title']}]({metadata['revision_url']})"
-                )
-                if section:
-                    reference += f", section: {section}"
+                reference = _pack_reference(source, metadata, section, first, last)
                 key = (source, first, last, str(metadata["revision"]))
+                if corroborated_keys is not None and row_id in corroborated_rows:
+                    corroborated_keys.add(key)
                 semantic_score = semantic.get(row_id)
                 literals = _literal_terms(section + "\n" + body) if requested_ids else set()
                 unmatched = [
@@ -1036,6 +1147,55 @@ class KnowledgeStore:
             if _rows:
                 return rows
             return _format_knowledge_context(rows, settings.max_context_chars)
+
+    @_guarded
+    def related_passage(self, source, line, terms, *, bridge_only=False):
+        """Check the grounded article and at most one hop to verified destination text."""
+        with closing(_connect_index(self.path, timeout=30)) as db:
+            if not db.execute("SELECT 1 FROM articles WHERE source=?", (source,)).fetchone():
+                return None
+            fts = _FTSQueries(db)
+
+            def result(path, candidate):
+                section, body, first, last, _ = candidate
+                metadata = json.loads(db.execute(
+                    "SELECT metadata FROM articles WHERE source=?", (path,),
+                ).fetchone()[0])
+                return (path, first, last, str(metadata["revision"])), (metadata["title"],), (
+                    _pack_reference(path, metadata, section, first, last)
+                ), body
+
+            candidates = list(_scoped_pack_rows(db, source, terms, require_all=False))
+            candidates.sort(key=lambda row: (-len(row[4]), max(row[2] - line, line - row[3], 0)))
+            direct = next((row for row in candidates if len(row[4]) == len(terms)), None)
+            # Prefer a match in the grounded article, with the cited location
+            # breaking ties between passages covering the same wording.
+            direct_near = direct and max(direct[2] - line, line - direct[3], 0) <= 32
+            if not bridge_only and direct_near:
+                return result(source, direct)
+
+            # Resolve names in the paragraph with the clue, not in adjacent paragraphs.
+            paragraphs = []
+            for _, body, _, _, matches in candidates[:3]:
+                paragraphs.extend(
+                    paragraph[:400] for paragraph in body.splitlines()
+                    if matches & _literal_terms(paragraph)
+                )
+            visited = {source}
+            for exact_titles in (False, True):
+                for paragraph in paragraphs[:3]:
+                    for target in _bridge_targets(
+                        self, db, fts, paragraph, source, exact_titles=exact_titles,
+                    ):
+                        if target in visited:
+                            continue
+                        visited.add(target)
+                        matched = next(
+                            _scoped_pack_rows(db, target, terms, require_all=True), None,
+                        )
+                        if matched:
+                            return result(target, matched)
+            return result(source, direct) if direct and not bridge_only else None
 
     @_guarded
     def read_file(self, path, start_line=1, line_count=100):
@@ -1403,7 +1563,7 @@ class KnowledgeLibrary:
 
     def context(
         self, query, settings, expand=None, previous_queries=(), memory_rows=(), *, denoise=None,
-        embed_query=None, skip_search=None, plain_prompt=True,
+        embed_query=None, skip_search=None, plain_prompt=True, topic_turns=(),
     ):
         if plain_prompt and _REWRITE_ONLY.fullmatch(" ".join(query.split())):
             return ""
@@ -1414,6 +1574,7 @@ class KnowledgeLibrary:
             search_query = _retrieval_query(query, previous_queries)
             if plain_prompt and skip_search and search_query == query and skip_search(query):
                 return ""
+            use_article_context = plain_prompt and search_query == query
             query = search_query
             compact = {
                 store for store in stores if embed_query and store.compact_vector_state()
@@ -1426,6 +1587,7 @@ class KnowledgeLibrary:
 
             def retrieve(store):
                 semantic = {} if store in compact else None
+                corroborated = set()
                 rows = store.context(
                     query,
                     settings,
@@ -1435,12 +1597,14 @@ class KnowledgeLibrary:
                     semantic_query=semantic_query,
                     semantic_scores=semantic,
                     semantic_budget=semantic_budget,
+                    corroborated_keys=corroborated,
                 )
-                return rows, semantic
+                return rows, semantic, corroborated
 
             with ThreadPoolExecutor(max_workers=min(2, len(stores))) as pool:
                 fetched = list(pool.map(retrieve, stores))
-            results, semantic_results = zip(*fetched, strict=True)
+            results, semantic_results, corroborated_results = zip(*fetched, strict=True)
+            corroborated = set().union(*corroborated_results)
             scores, rows, titles = {}, {}, {}
             memory_clues = [text for _, text, core in memory_rows if not core]
             clues = "\n".join([query, *memory_clues])
@@ -1512,7 +1676,13 @@ class KnowledgeLibrary:
                 passages = _filter_identifier_collisions(query, identifiers, passages)
             if denoise:
                 with suppress(Exception):
-                    passages = denoise(clues, passages)
+                    if corroborated:
+                        # The passage has exact support elsewhere in the article,
+                        # which a similarity check on this excerpt alone cannot see.
+                        retained = corroborated | {row[0] for row in denoise(clues, passages)}
+                        passages = [row for row in passages if row[0] in retained]
+                    else:
+                        passages = denoise(clues, passages)
             if (
                 semantic_candidates and not direct_sources
                 and (len(compact) == len(stores) or not passages)
@@ -1544,10 +1714,77 @@ class KnowledgeLibrary:
                     )
                     if focused:
                         passages = focused
-            return _format_knowledge_context(
-                [(reference, body) for _, _, reference, body in passages],
-                settings.max_context_chars,
-            )
+            def format_passages(excerpts):
+                return _format_knowledge_context(
+                    [(reference, body) for _, _, reference, body in excerpts],
+                    settings.max_context_chars,
+                )
+
+            context = format_passages(passages)
+            if use_article_context and settings.rag_results >= 2:
+                current = knowledge_source_pointers(query, context)
+                supplemental = None
+                with suppress(OSError, sqlite3.Error, ValueError):
+                    supplemental = self._related_context(
+                        stores, query, current, topic_turns, passages,
+                    )
+                if supplemental:
+                    offset = 1 if current or not _FOLLOWUP_OPENING.match(query.strip()) else 0
+                    passages.insert(offset, supplemental)
+                    del passages[settings.rag_results:]
+                    context = format_passages(passages)
+            return context
+
+    @staticmethod
+    def _related_context(stores, query, current, topic_turns, passages):
+        terms = _terms(_FOLLOWUP_OPENING.sub("", query.strip()))
+        sources = current
+        previous_terms = ()
+        if current:
+            # The grounded name/code is a search constraint for the first article.
+            # The destination must cover the other original terms in its own text.
+            terms = [
+                term for term in terms
+                if not (any(c.isalpha() for c in term) and any(c.isdigit() for c in term))
+                and not any(term in _terms(pointer.split(" — ", 1)[0]) for pointer in current)
+            ]
+        elif topic_turns:
+            sources = topic_turns[0][0]
+            if not sources and len(topic_turns) == 2:
+                sources = topic_turns[1][0]
+                previous_terms = _terms(_FOLLOWUP_OPENING.sub("", topic_turns[0][1].strip()))
+                if not 1 <= len(previous_terms) <= 4:
+                    return None
+        if not sources or not 1 <= len(terms) <= 4:
+            return None
+        literals = {re.sub(r"\W+", "", term) for term in terms}
+        if current and any(
+            literals <= _literal_terms(passage_evidence(row[3])) for row in passages
+        ):
+            return None  # Keep the existing same-article result when it covers the wording.
+        if not current and len(terms) >= 2 and passages:
+            words = [
+                re.escape(term[:-1]) + "s?" if len(term) > 3 and term.endswith("s")
+                else re.escape(term) for term in terms
+            ]
+            phrase = r"(?<!\w)" + r"[\s-]+".join(words) + r"(?!\w)"
+            if any(re.search(phrase, row[3], re.IGNORECASE) for row in passages[:2]):
+                return None  # Standalone retrieval already found the phrase or redirect.
+        for pointer in sources[:2]:
+            match = _POINTER_LOCATION.search(pointer)
+            if not match:
+                continue
+            source, line = match[1], int(match[2])
+            for store in stores:
+                if previous_terms and not store.related_passage(source, line, previous_terms):
+                    continue
+                row = store.related_passage(source, line, terms, bridge_only=bool(current))
+                if row and not any(
+                    key[0] == row[0][0] and key[1] <= row[0][2] and row[0][1] <= key[2]
+                    for key, *_ in passages
+                ):
+                    return row
+        return None
 
     @staticmethod
     def _focus_semantic(candidates, lexical, named_sources, query, limit):

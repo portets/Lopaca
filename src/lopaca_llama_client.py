@@ -46,6 +46,81 @@ _KNOWLEDGE_REFERENCES = re.compile(
 )
 _KNOWLEDGE_EXCERPT_SEPARATOR = "\n\n---\n\n[Source: Knowledge pack:"
 _OMITTED_TOOL_RESULT = json.dumps({"notice": "This earlier result was omitted to free context."})
+SAVED_MEMORY_TOOL_SOURCE = "Saved memories (view_memories)"
+_TOOL_SOURCE_NOTE = "\n\n<lopaca-tool-source-references>\n"
+_SOURCE_TOOLS = {
+    "search_web", "search_files", "read_file", "review_file", "view_pdf_page", "view_image",
+    "view_memories",
+}
+
+
+def _tool_source_pointers(name, output):
+    if name not in _SOURCE_TOOLS:
+        return ()
+    result = json.loads(output)
+    if not isinstance(result, dict) or "error" in result:
+        return ()
+    if name == "view_memories":
+        return (SAVED_MEMORY_TOOL_SOURCE,) if result.get("memories") else ()
+    if name == "search_web":
+        items = result.get("passages") or result.get("links") or result.get("images") or ()
+        pointers = (
+            item.get("source_url") or item.get("url") for item in items if isinstance(item, dict)
+        )
+    else:
+        items = result.get("matches", ()) if name == "search_files" else (result,)
+
+        def file_pointer(item):
+            path = item.get("path")
+            if not isinstance(path, str) or item.get("total_lines") == 0:
+                return None
+            if page := item.get("page"):
+                return f"{path} (page {page})"
+            line = item.get("line") or item.get("start_line")
+            if type(line) is int:
+                end = item.get("end_line")
+                if type(end) is int and end > line:
+                    return f"{path} (lines {line}-{end})"
+                return f"{path} (line {line})"
+            return path
+
+        pointers = (file_pointer(item) for item in items if isinstance(item, dict))
+    # Bound saved metadata and keep exact, reopenable pointers.
+    return tuple(dict.fromkeys(
+        pointer for pointer in pointers if isinstance(pointer, str) and 0 < len(pointer) <= 220
+    ))[:3]
+
+
+def _encode_source_pointers(sources, *, memories):
+    if not isinstance(sources, (list, tuple)):
+        return ""
+    selected, encoded = [], ""
+    for pointer in sources:
+        if not isinstance(pointer, str) or not pointer or pointer in selected:
+            continue
+        if pointer == SAVED_MEMORY_TOOL_SOURCE and not memories:
+            continue
+        candidate = [*selected, pointer]
+        data = json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).replace(
+            "<", r"\u003c"
+        )
+        # A per-reply budget keeps the serialized note stable as more replies are added.
+        if len(data.encode("utf-8")) <= 300:
+            selected, encoded = candidate, data
+    return encoded
+
+
+def source_note(tool_sources, *, memories, rag_sources=None):
+    sections = []
+    if encoded := _encode_source_pointers(tool_sources, memories=memories):
+        sections.append("Sources returned by tools for this reply (JSON data).\n" + encoded)
+    if encoded := _encode_source_pointers(rag_sources, memories=memories):
+        sections.append(
+            "Knowledge-pack excerpts supplied for this reply (JSON data).\n" + encoded
+        )
+    if not sections:
+        return ""
+    return _TOOL_SOURCE_NOTE + "\n".join(sections) + "\n</lopaca-tool-source-references>"
 
 
 def _tool_call_text(text):
@@ -62,6 +137,106 @@ def _tool_call_text(text):
         fence = _fence_after(line, fence)
         offset += len(line)
     return text, False
+
+
+_BLOCK_TAG = re.compile(r"^ {0,3}<([a-z][\w:-]*)(?:[ \t]+[^<>]*?)?>", re.IGNORECASE)
+_SUMMARY_REQUEST = re.compile(
+    r"\b(?:summar(?:y|ies|i[sz]e|i[sz]ing|i[sz]ation)|recap|tl\s*;?\s*dr|sum up)\b",
+    re.IGNORECASE,
+)
+
+
+def _without_restarted_reply(previous, part, *, finished):
+    """Suppress an exact restart across a tool call and keep the new continuation."""
+    if len(previous) < 80:
+        return part
+    candidate = part.lstrip()
+    if candidate.rstrip() == previous or (not finished and previous.startswith(candidate)):
+        return ""
+    if candidate.startswith(previous):
+        suffix = candidate[len(previous):]
+        if suffix.startswith("\n"):
+            return suffix.lstrip("\n")
+    return part
+
+
+def _without_short_summary(part, preceding):
+    """Remove unsolicited summary blocks from short replies, preserving code and footers."""
+    opening, closing = "<summary>", "</summary>"
+    tail = part.rsplit("\n", 1)[-1].strip().casefold()
+    if opening not in part.casefold() and not (tail and opening.startswith(tail)):
+        return part
+    parts = []
+    fence = None
+    hiding = False
+    for line in part.splitlines(keepends=True):
+        stripped = line.lstrip(" ")
+        candidate = stripped.rstrip().casefold()
+        if (
+            not hiding and fence is None and len(line) - len(stripped) <= 3 and candidate
+            and (candidate.startswith(opening) or opening.startswith(candidate))
+            and len((preceding + "".join(parts)).split()) < 120
+        ):
+            hiding = True
+        if hiding:
+            end = line.casefold().find(closing)
+            if end == -1:
+                continue
+            line = line[end + len(closing):]
+            hiding = False
+            if not line.strip():
+                continue
+        fence = _fence_after(line, fence)
+        parts.append(line)
+    filtered = "".join(parts)
+    if hiding:
+        visible, decision = memory_review(part)
+        if decision:
+            filtered = filtered.rstrip() + "\n\n" + part[len(visible):].lstrip()
+    return filtered
+
+
+def _without_repeated_blocks(answer, *, finished=False):
+    """Cut off the second of two consecutive, complete, verbatim blocks."""
+    lines = answer.splitlines(keepends=True)
+    offset = start = 0
+    previous = ""
+    fence = tag = None
+    for line in lines:
+        end = offset + len(line)
+        closing = None
+        if fence is not None:
+            fence = _fence_after(line, fence)
+            if fence is None and tag is None and (line.endswith("\n") or finished):
+                closing = end
+        elif tag is not None:
+            fence = _fence_after(line, None)
+            if fence is None and line.rstrip().casefold().endswith(f"</{tag}>"):
+                tag = None
+                closing = end
+        elif not line.strip():
+            if offset == start:
+                start = end
+            elif line.endswith("\n") or finished:
+                closing = offset
+        elif offset == start:
+            fence = _fence_after(line, None)
+            if fence is None and (opening := _BLOCK_TAG.match(line)):
+                name = opening[1].casefold()
+                if line[opening.end():].rstrip().casefold().endswith(f"</{name}>"):
+                    closing = end
+                elif line[opening.end():].strip() == "" and not opening[0].endswith("/>"):
+                    tag = name
+        if closing is not None:
+            block = answer[start:closing].rstrip("\r\n")
+            if block and block == previous:
+                return answer[:start].rstrip()
+            previous = block
+            start = end
+        offset = end
+    if finished and fence is None and tag is None and answer[start:].rstrip("\r\n") == previous:
+        return answer[:start].rstrip() if previous and start < len(answer) else None
+    return None
 
 
 def _valid_tool_calls(calls, tools):
@@ -199,6 +374,8 @@ def recent_messages(history, limit=3):
         if role not in counts or counts[role] >= limit:
             continue
         content = message.get("content", "").split("<lopaca-document-references>", 1)[0]
+        if role == "assistant":
+            content = content.split(_TOOL_SOURCE_NOTE, 1)[0]
         content = memory_review(content)[0]
         content = re.sub(r"<think>.*?(?:</think>|$)", "", content, flags=re.DOTALL).strip()
         if not content:
@@ -783,11 +960,13 @@ class LlamaClient:
         can_write_projects=None,
         can_view_memories=None,
         on_tool_dependency=None,
+        on_tool_sources=None,
         can_search_web=None,
         web_vector_rank=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
         dependency_outcomes = {}
+        self.trimmed_knowledge_context = None
 
         def resolve_tool_dependency(error):
             key = (error.system_dependency, error.python_package)
@@ -830,7 +1009,6 @@ class LlamaClient:
             self._on_context = on_context
             self._on_context_trim = on_context_trim
             self._context_user_content = context_user_content
-            self.trimmed_knowledge_context = None
             self._context_retry = self._context_expanding = expand_context
             web_search = WebSearch(
                 stopped, vector_rank=web_vector_rank, context_capacity=self.context_capacity,
@@ -882,6 +1060,11 @@ class LlamaClient:
                                  pdf_pages=True, project_writes=True, web_search=True)
             self.last_context_used = None
             answer, reasoning = "", ""
+            previous_tool_reply = ""
+            summary_requested = _SUMMARY_REQUEST.search(
+                context_user_content if context_user_content is not None
+                else messages[-1].get("content", "")
+            )
             continuations = 0
             turn = 0
             reviews = []
@@ -893,6 +1076,12 @@ class LlamaClient:
                 final_turn = repeated_search or turn == self.settings.max_tool_rounds
                 self._context_tools = tools = available_tools()
                 prefix = answer
+
+                def display_part(text, *, finished=False, previous=previous_tool_reply,
+                                 prefix=prefix):
+                    text = _without_restarted_reply(previous, text, finished=finished)
+                    return text if summary_requested else _without_short_summary(text, prefix)
+
                 seed = secrets.randbelow(2**32 - 1)
                 if on_seed:
                     on_seed(seed)
@@ -901,7 +1090,9 @@ class LlamaClient:
                     preserve_thinking,
                     stopped,
                     on_thinking,
-                    lambda text, prefix=prefix: on_answer(prefix + _tool_call_text(text)[0]),
+                    lambda text, prefix=prefix: on_answer(prefix + display_part(
+                        _tool_call_text(text)[0],
+                    )),
                     on_stats,
                     on_notice,
                     thinking,
@@ -912,6 +1103,7 @@ class LlamaClient:
                 )
                 reviews.clear()
                 part, malformed = _tool_call_text(part)
+                part = display_part(part, finished=True)
                 answer += part
                 reasoning += ("\n\n" if reasoning and thought else "") + thought
                 if malformed:
@@ -964,6 +1156,7 @@ class LlamaClient:
                     return answer, reasoning, error
                 if final_turn:
                     return answer, reasoning, TOOL_LIMIT_ERROR
+                previous_tool_reply = memory_review(part)[0].strip()
                 turn += 1
                 round_start = len(history)
                 history.append(
@@ -1011,6 +1204,8 @@ class LlamaClient:
                         )
                     tool_message["content"] = output
                     history.append(tool_message)
+                    if on_tool_sources and (sources := _tool_source_pointers(name, output)):
+                        on_tool_sources(sources)
                     if name == "review_file" and (path := json.loads(output).get("path")):
                         reviews.append((tool_message, path))
                 # A repeated read-only search with identical results adds no evidence.
@@ -1230,6 +1425,15 @@ class LlamaClient:
                     if content:
                         answer_parts.append(content)
                         answer = "".join(answer_parts)
+                        if not tool_calls and ("\n" in content or ">" in content):
+                            shortened = _without_repeated_blocks(
+                                answer,
+                            )
+                            if shortened is not None:
+                                answer_parts = [shortened]
+                                on_answer(shortened)
+                                finish_reason = "repeated_block"
+                                break
                         on_answer(answer)
                         if not tool_calls and excessive_hidden_reply(answer):
                             finish_reason = "hidden_text_cutoff"
@@ -1280,6 +1484,12 @@ class LlamaClient:
             error = None if stopped() else str(exc)
         finally:
             self.active_response = None
+        if not tool_calls and finish_reason == "stop" and not stopped():
+            shortened = _without_repeated_blocks("".join(answer_parts), finished=True)
+            if shortened is not None:
+                answer_parts = [shortened]
+                on_answer(shortened)
+                finish_reason = "repeated_block"
         calls = [tool_calls[index] for index in sorted(tool_calls)]
         if capture:
             capture.write("end", error=error, finish_reason=finish_reason, cancelled=stopped())
