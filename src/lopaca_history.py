@@ -6,7 +6,7 @@ import logging
 import queue
 import re
 import threading
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import replace
 
 from lopaca_rag import (
@@ -41,6 +41,51 @@ _HISTORY_STOP_WORDS = {
     "remember",
     "recall",
 }
+_ARCHIVED_MESSAGE_REFERENCE = re.compile(
+    r"(?<![\w./-])history/message-([1-9][0-9]{0,8})\.txt(?![\w./-])|"
+    r"\b(?:from|in|read|show|quote|open|repeat|retrieve|revisit|what did|what does)\s+"
+    r"(?:me\s+)?(?:the\s+)?message\s*#?([1-9][0-9]{0,8})(?!\d)",
+    re.IGNORECASE,
+)
+_EARLIER_COMMAND = re.compile(
+    r"\b(?:that|the) (?:shell )?command\b.{0,60}\b"
+    r"(?:earlier|before|previously|you (?:gave|suggested|wrote|showed))\b",
+    re.IGNORECASE,
+)
+_ARCHIVE_POINTER_LINE = re.compile(r" \(lines? ([1-9][0-9]{0,8})(?:-\d+)?\)")
+_OTHER_CHAT_REFERENCE = re.compile(
+    r"\b(?:in|from) (?:another|a different|the other) (?:chat|conversation)\b", re.IGNORECASE,
+)
+_ARCHIVE_EXCERPT_HEADER = re.compile(
+    r"^\[Source: (history/message-[1-9][0-9]*\.txt), lines (\d+)-(\d+);", re.MULTILINE,
+)
+
+
+def _requested_archive_numbers(query):
+    other_chat = _OTHER_CHAT_REFERENCE.search(query)
+    return list(dict.fromkeys(
+        int(match[1] or match[2]) for match in _ARCHIVED_MESSAGE_REFERENCE.finditer(query)
+        if match[1] or not other_chat
+    ))
+
+
+def exact_archive_pointer(query, context):
+    numbers = _requested_archive_numbers(query)
+    if len(numbers) != 1:
+        return None
+    header = _ARCHIVE_EXCERPT_HEADER.search(context)
+    if header and header[1] == f"history/message-{numbers[0]}.txt":
+        return f"{header[1]} (lines {header[2]}-{header[3]})"
+    return None
+
+
+def _archive_references(excerpts):
+    return (
+        "\n\n<lopaca-archive-references>\nEarlier messages in THIS chat. Cite the "
+        "supplied message paths and lines when relying on them.\n"
+        + "\n\n".join(excerpts)[:6000]
+        + "\n</lopaca-archive-references>"
+    )
 
 
 class HistoryIndex:
@@ -223,8 +268,34 @@ class HistoryIndex:
                     )
 
     def local_context(
-        self, query, chat_id, expand=None, *, boundary=None, previous_queries=(), vector_rank=None
+        self, query, chat_id, expand=None, *, boundary=None, previous_queries=(), vector_rank=None,
+        previous_sources=(),
     ):
+        explicit = _requested_archive_numbers(query)
+        command_source = {}
+        if (
+            not explicit
+            and _EARLIER_COMMAND.search(query)
+            and not _OTHER_CHAT_REFERENCE.search(query)
+        ):
+            for source in previous_sources:
+                if isinstance(source, str) and (
+                    match := _ARCHIVED_MESSAGE_REFERENCE.match(source)
+                ) and match[1]:
+                    start = _ARCHIVE_POINTER_LINE.search(source, match.end())
+                    command_source.setdefault(
+                        int(match[1]), max(1, int(start[1]) - 10) if start else 1,
+                    )
+            if len(command_source) != 1:
+                command_source.clear()
+        if explicit or command_source:
+            if boundary is None:
+                boundary = self.store.load_settings(chat_id).get("context_start", 0)
+            excerpts = self._exact_archive_excerpts(
+                chat_id, explicit or command_source, boundary, command_source=command_source,
+            )
+            if excerpts or explicit:
+                return _archive_references(excerpts) if excerpts else ""
         return self.context(
             query,
             chat_id,
@@ -234,6 +305,41 @@ class HistoryIndex:
             boundary=boundary,
             vector_rank=vector_rank,
         )
+
+    def _exact_archive_excerpts(self, chat_id, numbers, boundary, *, command_source):
+        from lopaca_agentic import _COMMAND_BLOCK_PATTERN, ChatFiles
+
+        files = ChatFiles(self.store.folder(chat_id))
+        excerpts = []
+        for number in list(numbers)[:3]:
+            if number > boundary:
+                continue
+            path = f"history/message-{number}.txt"
+            with suppress(OSError, ValueError):
+                result = files.read_file(
+                    path, start_line=command_source.get(number, 1), line_count=160,
+                )
+                text = result.get("text", "")
+                role = result.get("role")
+                if role not in ("user", "assistant") or not text.strip():
+                    continue
+                first, last = result["start_line"], result["end_line"]
+                if command_source:
+                    # Keep the command's exact lines and discard surrounding chatter.
+                    plain = re.sub(r"(?m)^\d+: ", "", text)
+                    commands = [m for m in _COMMAND_BLOCK_PATTERN.finditer(plain) if m[2].strip()]
+                    if role != "assistant" or len(commands) != 1:
+                        continue
+                    offset = plain.count("\n", 0, commands[0].start())
+                    length = len(commands[0][0].splitlines())
+                    first += offset
+                    last = first + length - 1
+                    text = "\n".join(text.splitlines()[offset:offset + length])
+                excerpts.append(
+                    f"[Source: {path}, lines {first}-{last}; "
+                    f"earlier in this chat, message {number}, role: {role}]\n{text}"
+                )
+        return excerpts
 
     def _update(self, chat_id, *, local=False, keep_hints=False):
         if not local and self._excluded_chat(chat_id):
@@ -446,12 +552,7 @@ class HistoryIndex:
         if not excerpts or not self.enabled(local=local):
             return ""
         if local:
-            return (
-                "\n\n<lopaca-archive-references>\nEarlier messages in THIS chat. Cite the "
-                "supplied message paths and lines when relying on them.\n"
-                + "\n\n".join(excerpts)[:6000]
-                + "\n</lopaca-archive-references>"
-            )
+            return _archive_references(excerpts)
         return (
             "\n\n<lopaca-history-references>\nExcerpts or summaries from OTHER chats. "
             "Use only when relevant. Cite the chat title and message range; current "

@@ -35,7 +35,7 @@ from lopaca_agentic import (
     write_file,
 )
 from lopaca_embeddings import RecallEmbeddings
-from lopaca_history import HistoryIndex
+from lopaca_history import HistoryIndex, exact_archive_pointer
 from lopaca_images import (
     image_file_extensions,
     image_mime_type,
@@ -81,6 +81,7 @@ from lopaca_platforms import (
 from lopaca_rag import (
     DocumentIndexer,
     MissingDocumentLibraryError,
+    document_source_pointers,
     format_document_context,
     pdf_ocr_available,
     read_document,
@@ -3087,6 +3088,14 @@ class ChatController:
         self.busy = True
         self.stop_requested = False
         self.view.begin_response(time.time(), chat_id=chat_id)
+        previous = chat["messages"][-2] if len(chat["messages"]) - start >= 2 else {}
+        previous_sources = previous.get("retrieval_sources", {}) if (
+            previous.get("role") == "assistant"
+        ) else {}
+        previous_archive_sources = (
+            [*previous.get("tool_sources", ()), *previous_sources.get("archive", ())]
+            if previous.get("role") == "assistant" else ()
+        )
         threading.Thread(
             target=self._stream,
             args=(
@@ -3100,6 +3109,8 @@ class ChatController:
                 documents,
                 images,
                 knowledge_topic_turns(chat["messages"][start:]),
+                previous_sources,
+                previous_archive_sources,
             ),
             daemon=True,
         ).start()
@@ -3258,6 +3269,8 @@ class ChatController:
         attached=(),
         images=(),
         topic_turns=(),
+        previous_sources=None,
+        previous_archive_sources=(),
     ):
         # Also wait for any documents added separately from the message.
         pending = imports
@@ -3296,6 +3309,8 @@ class ChatController:
                         images=images,
                         embeddings=embeddings,
                         topic_turns=topic_turns,
+                        previous_sources=previous_sources,
+                        previous_archive_sources=previous_archive_sources,
                     )
                 finally:
                     if embeddings:
@@ -3342,6 +3357,8 @@ class ChatController:
         images=(),
         embeddings=None,
         topic_turns=(),
+        previous_sources=None,
+        previous_archive_sources=(),
     ):
         pending = self._generation_clarification
         self._generation_clarification = None
@@ -3349,6 +3366,7 @@ class ChatController:
         history = messages[:-1]
         previous_queries = [item["content"] for item in history if item["role"] == "user"]
         plain_prompt = not (attached or images) and messages[-1]["content"] == query
+        previous_sources = previous_sources if plain_prompt and previous_sources else {}
         thinking_parameters_for_reply = self._generation_thinking
         if thinking_parameters_for_reply is None:
             thinking_parameters_for_reply, selector = self._select_auto_thinking(
@@ -3418,6 +3436,7 @@ class ChatController:
                 previous_queries=previous_queries,
                 refresh=False,
                 vector_rank=vector_rank,
+                previous_sources=previous_sources.get("documents", ()),
             )
         except Exception as exc:
             if not self.stop_requested:
@@ -3462,6 +3481,7 @@ class ChatController:
                     boundary=self._generation_context_start,
                     previous_queries=previous_queries,
                     vector_rank=vector_rank,
+                    previous_sources=previous_archive_sources if plain_prompt else (),
                 )
             except Exception as exc:
                 self.view.dispatch(self.view.notify, f"Chat archive retrieval unavailable: {exc}")
@@ -3489,9 +3509,10 @@ class ChatController:
                 + (f" and {len(attached) - 12} more files" if len(attached) > 12 else "")
                 + "]"
             )
-        messages[-1]["content"] += format_document_context(
+        document_context = format_document_context(
             retrieved, self.settings.max_context_chars, folder=folder
         )
+        messages[-1]["content"] += document_context
         knowledge_context = ""
         try:
             knowledge_context = self.knowledge.context(
@@ -3519,6 +3540,8 @@ class ChatController:
             messages[-1]["content"] += memory_context(memory_rows)
         request_seeds = []
         tool_sources = {}
+        web_sources = []
+        document_reads = []
 
         def record_seed(seed):
             request_seeds.append(seed)
@@ -3568,6 +3591,9 @@ class ChatController:
             can_view_memories=memories_enabled,
             can_search_web=lambda: self.get_chat_settings(chat_id)["web_search"] is True,
             web_vector_rank=embeddings.rank_web if embeddings else None,
+            previous_web_sources=previous_sources.get("web", ()),
+            on_web_evidence=web_sources.append,
+            on_document_read=document_reads.append,
             on_tool_dependency=self._install_tool_dependency,
             on_tool_sources=lambda sources: tool_sources.update(dict.fromkeys(sources)),
         )
@@ -3579,6 +3605,24 @@ class ChatController:
             knowledge_source_pointers(query, knowledge_context)
             if self._generation_answer_complete and knowledge_context else []
         )
+        retrieval_sources = {}
+        if self._generation_answer_complete:
+            removed_references = getattr(self.client, "removed_reference_types", ())
+            automatic = (
+                [] if "document" in removed_references
+                else document_source_pointers(query, document_context)
+            )
+            documents = {}
+            for pointer in [*reversed(document_reads), *automatic]:
+                documents.setdefault(pointer[0], pointer)
+            if documents:
+                retrieval_sources["documents"] = list(documents.values())[:2]
+            if "archive" not in removed_references and (
+                archive_pointer := exact_archive_pointer(query, archive_context)
+            ):
+                retrieval_sources["archive"] = [archive_pointer]
+            if web_sources:
+                retrieval_sources["web"] = web_sources[-1:]
 
         clarification = False
         if memory_enabled:
@@ -3672,6 +3716,7 @@ class ChatController:
             request_seeds,
             saved_tool_sources,
             saved_rag_sources,
+            retrieval_sources,
         )
 
     def _set_context_processing(self, active):
@@ -3748,7 +3793,7 @@ class ChatController:
 
     def finish_response(
         self, answer, reasoning, error, finished_at=None, clarification=False, request_seeds=None,
-        tool_sources=None, rag_sources=None,
+        tool_sources=None, rag_sources=None, retrieval_sources=None,
     ):
         if self._generation_deleted:
             self._steering_pending = False
@@ -3807,6 +3852,8 @@ class ChatController:
             chat["messages"][-1]["tool_sources"] = tool_sources
         if rag_sources and not interrupted:
             chat["messages"][-1]["rag_sources"] = rag_sources
+        if retrieval_sources and not interrupted:
+            chat["messages"][-1]["retrieval_sources"] = retrieval_sources
         if (
             not interrupted
             and self._generation_thinking is None

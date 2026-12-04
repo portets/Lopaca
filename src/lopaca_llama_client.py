@@ -91,6 +91,21 @@ def _tool_source_pointers(name, output):
     ))[:3]
 
 
+def _document_read_anchor(output):
+    """Only a successful read of actual document text establishes a location."""
+    result = json.loads(output)
+    if not isinstance(result, dict) or "error" in result:
+        return None
+    path, first, last = (result.get(key) for key in ("path", "start_line", "end_line"))
+    if (
+        isinstance(path, str) and path.startswith("documents/") and path != "documents/"
+        and type(first) is int and type(last) is int and 1 <= first <= last
+        and result.get("text")
+    ):
+        return [path.removeprefix("documents/"), first, last, ""]
+    return None
+
+
 def _encode_source_pointers(sources, *, memories):
     if not isinstance(sources, (list, tuple)):
         return ""
@@ -770,6 +785,7 @@ class LlamaClient:
             block = max(blocks, key=lambda match: len(match[0]))
             if block[1] == "knowledge":
                 self.trimmed_knowledge_context = ""
+            self.removed_reference_types.add(block[1])
             current["content"] = original + suffix[: block.start()] + suffix[block.end() :]
             size = count()
         if size > hard_ceiling:
@@ -963,10 +979,14 @@ class LlamaClient:
         on_tool_sources=None,
         can_search_web=None,
         web_vector_rank=None,
+        previous_web_sources=(),
+        on_web_evidence=None,
+        on_document_read=None,
     ):
         """Keep read-only tool exchanges local to this request, with bounded follow-ups."""
         dependency_outcomes = {}
         self.trimmed_knowledge_context = None
+        self.removed_reference_types = set()
 
         def resolve_tool_dependency(error):
             key = (error.system_dependency, error.python_package)
@@ -1013,6 +1033,7 @@ class LlamaClient:
             web_search = WebSearch(
                 stopped, vector_rank=web_vector_rank, context_capacity=self.context_capacity,
                 user_question=context_user_content or "",
+                previous_sources=previous_web_sources, on_evidence=on_web_evidence,
             )
 
             def web_enabled():
@@ -1206,6 +1227,10 @@ class LlamaClient:
                     history.append(tool_message)
                     if on_tool_sources and (sources := _tool_source_pointers(name, output)):
                         on_tool_sources(sources)
+                    if name == "read_file" and on_document_read and (
+                        anchor := _document_read_anchor(output)
+                    ):
+                        on_document_read(anchor)
                     if name == "review_file" and (path := json.loads(output).get("path")):
                         reviews.append((tool_message, path))
                 # A repeated read-only search with identical results adds no evidence.

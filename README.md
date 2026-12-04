@@ -37,7 +37,7 @@ Retrieval uses SQLite FTS5/BM25, phrase and identifier matching, and filename/se
 # TO-DO
 - More advanced agentic mode
 - Make features list
-- Add Qwen Flash Next when llama-server gains moe-stream support
+- Add Qwen Flash Next when llama-server gains moe-stream support(or better ngram on ssd support?)
 
 # Further TO-DOs
 - Add support for other llm servers

@@ -82,6 +82,10 @@ _PAGE_DATE_FIELDS = {
 _WEB_CALLS_PER_REPLY = 8
 _WEB_FINISH = "Web limit reached. Answer now. Flag gaps. Skip speculative local reads."
 _WEB_EVIDENCE_NOTE = "If the passages answer the question, cite them and stop using tools."
+_FRESH_WEB_QUERY = re.compile(
+    r"\b(?:current(?:ly)?|latest|today|yesterday|tomorrow|recent|updated|newer|"
+    r"this (?:week|month|year))\b", re.IGNORECASE,
+)
 _PYPI_JSON_PATH = re.compile(r"/pypi/[\w.-]+(?:/[\w.!+-]+)?/json/?")
 _GITHUB_RELEASE_PATH = re.compile(r"/[^/]+/[^/]+/releases/tag/.+")
 _HEADERS = {
@@ -624,13 +628,20 @@ _WEB_DATE_BYTES = _result_size({"current_local_date": "0000-00-00"})
 class WebSearch:
     """Keep source metadata and cleaned pages for the current reply."""
 
-    def __init__(self, stopped, *, vector_rank=None, context_capacity=None, user_question=""):
+    def __init__(
+        self, stopped, *, vector_rank=None, context_capacity=None, user_question="",
+        previous_sources=(), on_evidence=None,
+    ):
         self.stopped = stopped
         self.vector_rank = partial(vector_rank, cache={}) if vector_rank else None
         self.user_question = user_question[:450]
+        self.previous_sources = previous_sources[:1]
+        self.on_evidence = on_evidence
         self.titles = {}
         self.news_metadata = {}
         self.pages = {}
+        self.cited_sections = {}
+        self.section_chunks = {}
         self.read_excerpts = {}
         self.page_access = {}
         self.avoid_pages = set()
@@ -683,7 +694,7 @@ class WebSearch:
                 result = self._search(query, focus, links_only, news=True)
             elif url and not links_only:
                 try:
-                    result = self._read(url, focus)
+                    result = self._cached_evidence(query, focus, url=url) or self._read(url, focus)
                 except (OSError, ValueError):
                     if not query:
                         raise
@@ -691,7 +702,10 @@ class WebSearch:
                 if query and not result.get("passages") and result.get("status") != "same_passages":
                     result = self._search(query, focus, False)
             else:
-                result = self._search(query, focus, links_only)
+                result = (
+                    (self._cached_evidence(query, focus) or self._previous_evidence(query, focus))
+                    if not links_only else None
+                ) or self._search(query, focus, links_only)
         except ImportError as exc:
             raise OSError(
                 "Web search libraries could not load. Reinstall Optional Features."
@@ -704,11 +718,130 @@ class WebSearch:
         size = _result_size(result)
         if size > self._result_budget():
             result = {"error": "This source could not fit in the remaining web context."}
+        if result.get("status") != "preview":
+            first_url = None
+            for passage in result.get("passages", ()):
+                if passage.get("excerpt") and isinstance(passage.get("url"), str):
+                    citation = passage["url"]
+                    first_url = first_url or citation
+                    if urlsplit(citation).fragment and citation in self.pages:
+                        self.cited_sections.pop(citation, None)
+                        self.cited_sections[citation] = passage["excerpt"]
+            if self.on_evidence and first_url:
+                self.on_evidence(first_url)
         result["current_local_date"] = date.today().isoformat()
         self.bytes_left -= _result_size(result)
         if not self.remaining:
             result["research_status"] = _WEB_FINISH
         return result
+
+    def _cached_evidence(self, query, focus, *, url=""):
+        """Reuse a cited section only when it contains the requested focus."""
+        if not self.cited_sections or not focus or _SITE_FILTER.search(query):
+            return None
+        if _FRESH_WEB_QUERY.search(f"{query} {focus}"):
+            return None
+        from lopaca_rag import _literal_terms, _query_literals
+
+        wanted = _query_literals(focus)
+        scope = _query_literals(query) - wanted
+        if not wanted or (not url and not scope):
+            return None
+        for citation in islice(reversed(self.cited_sections), 4):
+            if self.stopped():
+                raise InterruptedError("Web request interrupted.")
+            if url and (
+                urldefrag(citation)[0] != urldefrag(url)[0]
+                or (urlsplit(url).fragment and url != citation)
+            ):
+                continue
+            meta, text, anchors, _ = self.pages[citation]
+            base = urldefrag(citation)[0]
+            if base not in self.section_chunks or self.section_chunks[base][0] != text:
+                self.section_chunks[base] = text, _web_chunks(text, "", _FOCUSED_CHUNK_CHARS)
+            chunks = self.section_chunks[base][1]
+            section_chunks = _linked_section(chunks, citation, anchors)
+            if section_chunks is chunks:
+                continue
+            for section, first, last, body in section_chunks:
+                prose = re.sub(r"(?m)^ {0,3}#{1,6}\s+.*$", "", _PASSAGE_LINK.sub("", body))
+                literals = _literal_terms(prose)
+                if not wanted <= literals or (
+                    not url and not scope <= literals | _literal_terms(f"{meta['title']} {section}")
+                ):
+                    continue
+                excerpt = _format_web_passage(text.splitlines(), section, first, last, body)
+                if " ".join(excerpt.split()) in " ".join(self.cited_sections[citation].split()):
+                    return {
+                        "url": citation, "status": "same_passages",
+                        "note": "Passages already returned. Use them or follow a relevant link.",
+                    }
+                result = {
+                    "note": _WEB_EVIDENCE_NOTE,
+                    "passages": [{**meta, "url": citation, "excerpt": excerpt}],
+                }
+                if _result_size(result) <= self._result_budget():
+                    return result
+        return None
+
+    def _previous_evidence(self, query, focus):
+        """Try one earlier verified page and at most one of its links."""
+        if not self.previous_sources:
+            return None
+        urls, self.previous_sources = self.previous_sources, ()
+        if _SITE_FILTER.search(query) or _FRESH_WEB_QUERY.search(
+            f"{self.user_question} {query} {focus}"
+        ):
+            return None
+        from lopaca_rag import _literal_terms, _query_literals, source_followup_terms
+
+        terms = source_followup_terms(self.user_question)
+        if not terms:
+            return None
+        original = " ".join(terms)
+        wanted = _query_literals(original)
+        url = urls[0]
+        if not isinstance(url, str):
+            return None
+
+        def verified(pages):
+            result = self._rank_pages(pages, original)
+            if not result:
+                return None
+            passages = []
+            for passage in result["passages"]:
+                body = re.sub(r"(?m)^(?:Section: |#{1,6}\s+).*\n?", "", passage["excerpt"])
+                if wanted <= _literal_terms(_PASSAGE_LINK.sub("", body)):
+                    passages.append(passage)
+            return {**result, "passages": passages} if passages else None
+
+        try:
+            host = urlsplit(url).hostname
+            if not host:
+                return None
+            sites = (host,)
+            page = self._load_page(url, "", original, timeout=1, sites=sites)
+            if not page[1]:
+                return None
+            self._cache_page(url, page)
+            if result := verified({url: page}):
+                return result
+            targets = _unvisited_links(
+                {url: page}, f"{query} {focus} {original}", {urldefrag(url)[0]}, 1, targeted=True,
+            ) or [
+                link for link, (label, _) in page[3]
+                if urlsplit(link).hostname == host and wanted <= _literal_terms(label)
+                and urldefrag(link)[0] != urldefrag(url)[0]
+            ][:1]
+            if targets:
+                linked = self._fetch_pages(targets, original, sites, timeout=1)
+                return verified(linked)
+        except InterruptedError:
+            raise
+        except (OSError, ValueError):
+            # A stale or unreachable pointer should fall through to ordinary discovery.
+            return None
+        return None
 
     def _remember_passage_aliases(self, passages, query):
         from lopaca_rag import _query_literals
@@ -1066,6 +1199,7 @@ class WebSearch:
         passage.update(excerpt=excerpt, url=section_url)
         if matched:
             del result["status"]
+            self.pages[section_url] = page
         if focus and excerpt:
             previous = self.read_excerpts.get(section_url)
             self.read_excerpts[section_url] = excerpt

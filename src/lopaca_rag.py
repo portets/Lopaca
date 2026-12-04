@@ -12,6 +12,7 @@ import json
 import logging
 import lzma
 import math
+import posixpath
 import queue
 import re
 import shutil
@@ -32,6 +33,7 @@ from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote, urlsplit
 
 from lopaca_images import pdf_renderer_available
 from lopaca_platforms import MissingDependencyError, SystemDependency
@@ -2043,6 +2045,144 @@ def _retrieval_query(query, previous_queries):
     return "\n".join(queries)
 
 
+_SOURCE_FOLLOWUP = re.compile(
+    r"^(?:and\b|(?:what|how) about\b|(?:does|did|can|could|is|was|will) (?:it|that|they)\b|"
+    r"(?:what|when|where|which|how)(?:['\u2019]s (?:its|their)\b| "
+    r"(?:(?:is|was|does|did|can|will) (?:it|that|they)\b|(?:is|was|are|were) (?:its|their)\b)))",
+    re.IGNORECASE,
+)
+_SOURCE_SWITCH = re.compile(
+    r"\b(?:instead|unrelated)\b|^(?:and |(?:what|how) about )?(?:another|the other|a different)\b",
+    re.IGNORECASE,
+)
+_DOCUMENT_EXCERPT = re.compile(
+    r"^\[Source: documents/(.+?), lines (\d+)-(\d+)(?:, section: (.*))?\]\n", re.MULTILINE,
+)
+_LOCAL_LINK = re.compile(
+    r"\[[^\]\n]+\]\(<?([^>\n)]+)>?\)|`([^`\n]+)`|"
+    r"(?<![\w./:@-])([\w-]+(?:/[\w.-]+)*\.[a-zA-Z][\w-]{0,9})(?![\w/-])",
+)
+
+
+def _document_prose(text):
+    # Keep inline code identifiers, but a link label alone is a lead, not evidence.
+    return _LOCAL_LINK.sub(
+        lambda match: match[0] if match[2] and not Path(match[2]).suffix else "",
+        text,
+    )
+
+
+def source_followup_terms(query):
+    """Use prior sources only for short questions with an explicit continuation cue."""
+    query = query.strip()
+    if not _SOURCE_FOLLOWUP.match(query) or _SOURCE_SWITCH.search(query) or re.search(
+        r"https?://|\bsite:", query, re.IGNORECASE,
+    ):
+        return ()
+    terms = _terms(query)
+    if not (1 <= len(terms) <= 4) or any(
+        "/" in term or Path(term).suffix or re.fullmatch(r"\d{4}", term) for term in terms
+    ):
+        return ()
+    return terms
+
+
+def document_source_pointers(query, context):
+    """Save locations of strongly matched excerpts that actually fit the context."""
+    headers = list(_DOCUMENT_EXCERPT.finditer(context))
+    if not headers:
+        return []
+    terms = _query_literals(query)
+    query_words = set(_terms(query))
+    pointers = {}
+    for index, match in enumerate(headers):
+        source, first, last, section = match.groups()
+        if source in pointers:
+            continue
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(context)
+        body = context[match.end():end].split("</lopaca-document-references>", 1)[0]
+        body = re.sub(r"(?m)^ {0,3}#{1,6}\s+.*$", "", body.removesuffix("\n\n---\n\n")).strip()
+        names = {source.casefold(), Path(source).name.casefold()}
+        named = bool(names & query_words) or any(
+            re.search(r"(?<![\w./-])(?:documents/)?" + re.escape(name) + r"(?![\w./-])",
+                      query.casefold())
+            for name in names
+        )
+        matches = terms & _literal_terms(body + "\n" + (section or ""))
+        if body and (named or (len(matches) >= 2 and matches == terms)):
+            pointers[source] = [source, int(first), int(last), section or ""]
+        if len(pointers) == 2:
+            break
+    return list(pointers.values())
+
+
+def _local_document_links(connection, source, body):
+    """Resolve references against the current chat's index without opening paths."""
+    for raw in itertools.islice(_LOCAL_LINK.finditer(body), 12):
+        reference = next(value for value in raw.groups() if value is not None).strip()
+        with suppress(ValueError):
+            parsed = urlsplit(reference)
+            relative = unquote(parsed.path)
+            if parsed.scheme or parsed.netloc or relative.startswith("/") or not relative:
+                continue
+            target = (
+                posixpath.normpath(relative.removeprefix("documents/"))
+                if relative.startswith("documents/") else
+                posixpath.normpath(posixpath.join(posixpath.dirname(source), relative))
+            )
+            if target != source and connection.execute(
+                "SELECT 1 FROM files WHERE path=?", (target,),
+            ).fetchone():
+                yield target
+            elif not raw[1] and "/" not in relative:
+                matches = connection.execute(
+                    "SELECT source FROM source_names WHERE name_key=? LIMIT 2",
+                    (relative.casefold(),),
+                ).fetchall()
+                if len(matches) == 1 and matches[0][0] != source:
+                    yield matches[0][0]
+
+
+def _nearby_document_passage(connection, terms, previous_sources):
+    wanted = _query_literals(" ".join(terms))
+    expression = "body:(" + " AND ".join(map(_quote, terms)) + ")"
+    fts = _FTSQueries(connection)
+    for pointer in previous_sources[:2]:
+        if not isinstance(pointer, (list, tuple)) or len(pointer) != 4:
+            continue
+        source, first, last, section = pointer
+        if not isinstance(source, str) or not isinstance(section, str):
+            continue
+        if type(first) is not int or type(last) is not int:
+            continue
+        nearby = connection.execute(
+            "SELECT rowid,source,section,body,start_line,end_line FROM chunk_content "
+            "WHERE source=? AND start_line<=? AND end_line>=? "
+            "ORDER BY abs(start_line-?), rowid LIMIT 20",
+            (source, last + 48, max(1, first - 48), first),
+        ).fetchall()
+        if not section:
+            # Retrieval can combine excerpts from several sections before formatting.
+            section = next((row[2] for row in nearby if row[4] <= first <= row[5]), "")
+        links = {}
+        for row in nearby:
+            if row[2] != section:
+                continue
+            if wanted <= _literal_terms(_document_prose(row[3])):
+                return row
+            for target in _local_document_links(connection, source, row[3]):
+                links[target] = None
+        for target in itertools.islice(links, 2):
+            for hit in fts.search(expression, 8, (target,)):
+                row = connection.execute(
+                    "SELECT rowid,source,section,body,start_line,end_line FROM chunk_content "
+                    "WHERE rowid=?", hit,
+                ).fetchone()
+                if wanted <= _literal_terms(_document_prose(row[3])):
+                    return row
+    return None
+
+
 def retrieve(
     query,
     folder,
@@ -2053,8 +2193,10 @@ def retrieve(
     refresh=True,
     *,
     vector_rank=None,
+    previous_sources=(),
 ):
     """Retrieve passages; background-indexed callers can skip the folder scan."""
+    followup = source_followup_terms(query) if previous_sources else ()
     query = _retrieval_query(query, previous_queries)
     # Citations and file tools use documents/ paths; the index keys are relative to it.
     search_query = re.sub(r"(?<![\w./-])documents/(?=[\w.-])", "", query, flags=re.IGNORECASE)
@@ -2091,6 +2233,28 @@ def retrieve(
                 rows = vector_rank(
                     connection, search_query, rows, scope="documents", limit=settings.rag_results
                 )
+        if followup and settings.rag_results >= 2 and not stopped():
+            with suppress(sqlite3.Error):
+                if nearby := _nearby_document_passage(connection, followup, previous_sources):
+                    rows = [nearby, *(row for row in rows if not (
+                        row[1] == nearby[1] and row[4] <= nearby[5] and row[5] >= nearby[4]
+                    ))][:settings.rag_results]
+        elif rows and settings.rag_results >= 2 and not stopped():
+            # An explicit filename can ground a related lookup in the same request.
+            # Keep the named file first and fill a gap only with verified text.
+            _, source, section, _, first, last = rows[0]
+            names = {source.casefold(), Path(source).name.casefold()}
+            query_words = set(_terms(search_query))
+            details = tuple(sorted(query_words - names))
+            if names & query_words and 1 <= len(details) <= 4:
+                wanted = _query_literals(" ".join(details))
+                if not any(wanted <= _literal_terms(_document_prose(row[3])) for row in rows):
+                    with suppress(sqlite3.Error):
+                        nearby = _nearby_document_passage(
+                            connection, details, [(source, first, last, section)],
+                        )
+                        if nearby and nearby[0] not in {row[0] for row in rows}:
+                            rows = [rows[0], nearby, *rows[1:settings.rag_results - 1]]
         retrieved = []
         for _, source, section, body, first, last in rows:
             reference = f"documents/{source}, lines {first}-{last}"
