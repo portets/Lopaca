@@ -236,7 +236,7 @@ def install_optional_features(folder, stopped, progress, *, uv, python_package=N
     wanted = (
         {name for name, requirement in _OPTIONAL_REQUIREMENTS.items()
          if requirement.partition(">=")[0].casefold() == python_package.casefold()}
-        if python_package else _OPTIONAL_REQUIREMENTS.keys()
+        if python_package else set(_OPTIONAL_REQUIREMENTS)
     )
     if python_package == "pypdfium2":
         wanted.add("PIL")

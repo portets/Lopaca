@@ -319,6 +319,7 @@ def _install_apt_packages(packages, allow_terminal):
     authorizations = _apt_authorizations(allow_terminal)
     if not authorizations:
         raise RuntimeError("System package installation needs Polkit or administrator access.")
+    show_output = allow_terminal and sys.stderr.isatty()
     # Elevate only this fixed APT transaction. Polkit or sudo handles credentials.
     command = (
         "/usr/bin/sh", "-c",
@@ -333,7 +334,8 @@ def _install_apt_packages(packages, allow_terminal):
         result = subprocess.run(
             [*authorization, *command],
             stdin=subprocess.DEVNULL if graphical or not allow_terminal else None,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+            stdout=None if show_output else subprocess.PIPE,
+            stderr=None if show_output else subprocess.STDOUT, text=True, errors="replace",
         )
         if result.returncode == 0:
             return
@@ -341,7 +343,8 @@ def _install_apt_packages(packages, allow_terminal):
             raise RuntimeError("System package installation was canceled.")
         if not graphical or result.returncode != 127:
             break
-    raise RuntimeError(result.stdout.strip()[-3000:] or "System package installation failed.")
+    output = (result.stdout or "").strip()
+    raise RuntimeError(output[-3000:] or "System package installation failed.")
 
 
 def _check_desktop_runtime():
@@ -355,7 +358,7 @@ def _check_desktop_runtime():
         from gi.repository import Adw, Gtk
     except (ImportError, OSError, ValueError) as exc:
         raise RuntimeError(
-            "Lopaca requires PyGObject and the GTK4 and libadwaita bindings.\n\n" + str(exc)
+            "GTK not available\n\nLopaca requires PyGObject and the GTK4 and libadwaita bindings."
         ) from exc
     if Gtk.check_version(4, 10, 0) or (Adw.get_major_version(), Adw.get_minor_version()) < (1, 5):
         raise RuntimeError("Lopaca requires GTK 4.10 or newer and libadwaita 1.5 or newer.")

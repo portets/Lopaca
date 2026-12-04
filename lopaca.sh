@@ -50,6 +50,46 @@ offer_desktop_install() {
     fi
 }
 
+close_desktop_progress() {
+    if [[ -n "$progress_input" ]]; then
+        # Zenity closes when its progress stream reaches EOF.
+        exec {progress_input}>&-
+        wait "$progress_pid" || true
+    elif [[ -n "$progress_service" && "$progress_object" == /ProgressDialog ]]; then
+        if [[ "$progress_client" == gdbus ]]; then
+            gdbus call --session --dest "$progress_service" --object-path "$progress_object" \
+                --timeout 2 --method org.kde.kdialog.ProgressDialog.close >/dev/null 2>&1 || true
+        else
+            busctl --user --timeout=2s call "$progress_service" "$progress_object" \
+                org.kde.kdialog.ProgressDialog close >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+install_desktop_dependencies() (
+    progress_input='' progress_pid='' progress_service='' progress_object='' progress_client=''
+    progress_title='Installing Lopaca dependencies'
+    progress_message='Installing GTK and libadwaita. This may take a moment.'
+    trap close_desktop_progress EXIT
+    if [[ "$dialog" == zenity ]]; then
+        exec {progress_input}> >(zenity --progress --pulsate --auto-close --no-cancel \
+            --title="$progress_title" --text="$progress_message" >/dev/null 2>&1)
+        progress_pid=$!
+    elif [[ "$dialog" == kdialog ]]; then
+        if command -v gdbus >/dev/null; then
+            progress_client=gdbus
+        elif command -v busctl >/dev/null; then
+            progress_client=busctl
+        fi
+        if [[ -n "$progress_client" ]]; then
+            reference=$(kdialog --title "$progress_title" --progressbar "$progress_message" 0) || reference=''
+            read -r progress_service progress_object <<< "$reference"
+        fi
+    fi
+    python3 -I "$platform_script" install-desktop &&
+        python3 -P "$platform_script" check-desktop
+)
+
 if ! command -v python3 >/dev/null; then
     message="The python3 command was not found. Lopaca needs Python 3.13 or newer."
     if "$install_check"; then
@@ -82,8 +122,9 @@ if ! error=$(python3 -P "$platform_script" check-desktop 2>&1); then
     if reason=$(python3 -I "$platform_script" can-install-desktop 2>&1); then
         if offer_desktop_install "$error"$'\n\nInstall the required system packages?'; then
             printf '%s\n' 'Installing Lopaca desktop dependencies…' >&2
-            if ! error=$(python3 -I "$platform_script" install-desktop 2>&1) ||
-                ! error=$(python3 -P "$platform_script" check-desktop 2>&1); then
+            if [[ -z "$dialog" && -t 0 ]]; then
+                install_desktop_dependencies || "$install_check" || exit 1
+            elif ! error=$(install_desktop_dependencies 2>&1); then
                 show_problem "$error" 'Could not install Lopaca desktop dependencies'
                 "$install_check" || exit 1
             fi

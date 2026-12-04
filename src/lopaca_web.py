@@ -15,6 +15,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, suppress
 from datetime import date
+from email.utils import parsedate_to_datetime
 from functools import cache, partial
 from html import unescape
 from importlib.util import find_spec
@@ -23,7 +24,8 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, sleep, time
+from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from warnings import catch_warnings, filterwarnings
@@ -42,6 +44,12 @@ _RANGE_WORKER_COUNTS = (4, 8, 16, 32)
 _RANGE_SAMPLE_SIZE = _RANGE_WORKER_COUNTS[-1] * _RANGE_SIZE
 _RANGE_MINIMUM_SIZE = 32 * 1024**2
 _RANGE_SAMPLES_BETWEEN_PROBES = 16
+_HUB_RANGE_REQUEST_LIMIT = 768
+_DOWNLOAD_RETRY_ATTEMPTS = 3
+_DOWNLOAD_MAX_RETRY_WAIT = 305  # Hugging Face uses five-minute quota windows.
+_DOWNLOAD_RATE_LIMIT_ERROR = "The download server is rate limiting requests. Retry later to resume."
+_DOWNLOAD_COOLDOWNS = {}
+_DOWNLOAD_COOLDOWN_LOCK = Lock()
 _REDIRECTS = {301, 302, 303, 307, 308}
 _SOCKET_TIMEOUT = 5
 _DOWNLOAD_TIMEOUT = 15
@@ -161,6 +169,57 @@ class _RangeUnavailableError(Exception):
     pass
 
 
+def _rate_limit_delay(headers, fallback):
+    retry_after = headers.get("Retry-After", "").strip()
+    if re.fullmatch(r"[0-9]{1,9}", retry_after):
+        return int(retry_after)
+    if retry_after:
+        try:
+            return max(0, parsedate_to_datetime(retry_after).timestamp() - time())
+        except (OverflowError, OSError, TypeError, ValueError):
+            pass
+    # Hugging Face sends the remaining window in its RateLimit header.
+    if reset := re.search(r"(?:^|;)\s*t=([0-9]{1,9})(?=\s*(?:[;,]|$))",
+                          headers.get("RateLimit", "")):
+        return int(reset[1])
+    return fallback
+
+
+def _note_download_throttle(url, error, fallback):
+    host = urlsplit(url).netloc
+    until = monotonic() + max(1, _rate_limit_delay(error.headers or {}, fallback))
+    with _DOWNLOAD_COOLDOWN_LOCK:
+        _DOWNLOAD_COOLDOWNS[host] = max(until, _DOWNLOAD_COOLDOWNS.get(host, 0))
+
+
+def _download_cooldown(url):
+    host = urlsplit(url).netloc
+    with _DOWNLOAD_COOLDOWN_LOCK:
+        return max(0, _DOWNLOAD_COOLDOWNS.get(host, 0) - monotonic())
+
+
+def _open_download(url, headers, stopped):
+    deadline = monotonic() + _DOWNLOAD_MAX_RETRY_WAIT
+    for attempt in range(_DOWNLOAD_RETRY_ATTEMPTS + 1):
+        while True:
+            if stopped():
+                raise InterruptedError("Download cancelled.")
+            delay = _download_cooldown(url)
+            if not delay:
+                break
+            if monotonic() + delay > deadline:
+                raise OSError(_DOWNLOAD_RATE_LIMIT_ERROR)
+            sleep(min(delay, 0.2))
+        try:
+            return urlopen(Request(url, headers=headers), timeout=60)
+        except HTTPError as error:
+            if error.code != 429:
+                raise
+            _note_download_throttle(url, error, 2 ** (attempt + 1))
+            error.close()
+    raise OSError(_DOWNLOAD_RATE_LIMIT_ERROR)
+
+
 def _read_range(url, start, end, size, stopped):
     if stopped():
         raise InterruptedError("Download cancelled.")
@@ -183,18 +242,18 @@ def _read_range(url, start, end, size, stopped):
         return data
 
 
-def _range_concurrency():
+def _range_concurrency(worker_counts=_RANGE_WORKER_COUNTS):
     """Compare equal-size samples and recheck periodically or after a slowdown."""
-    preferred = _RANGE_WORKER_COUNTS[0]
+    preferred = worker_counts[0]
     while True:
         speeds = {preferred: (yield preferred)}
-        for workers in _RANGE_WORKER_COUNTS:
+        for workers in worker_counts:
             if workers not in speeds:
                 speeds[workers] = yield workers
 
         # A small speed difference does not justify extra connections and buffers.
         cutoff = max(speeds.values()) * 0.85
-        preferred = next(workers for workers in _RANGE_WORKER_COUNTS if speeds[workers] >= cutoff)
+        preferred = next(workers for workers in worker_counts if speeds[workers] >= cutoff)
         for _ in range(_RANGE_SAMPLES_BETWEEN_PROBES):
             speed = yield preferred
             if speed < speeds[preferred] * 0.6:
@@ -204,23 +263,43 @@ def _range_concurrency():
 def _download_ranges(url, path, size, offset, digest, stopped, on_progress):
     """Append completed ranges in order so the staged file always remains resumable."""
     cancelled = Event()
+    hub_file = _huggingface_file(url)
+    range_size = _RANGE_SIZE
+    if hub_file and size >= 4 * 1024**3:
+        range_size *= 4
+    counts = tuple(
+        count for count in _RANGE_WORKER_COUNTS if count * range_size <= _RANGE_SAMPLE_SIZE
+    )
+    # Each Hub range can cost a resolver request. Stream the remainder after a bounded prefix.
+    end = min(size, offset + _HUB_RANGE_REQUEST_LIMIT * range_size) if hub_file else size
 
     def fetch(start, end):
-        return _read_range(url, start, end, size, lambda: stopped() or cancelled.is_set())
+        if _download_cooldown(url):
+            raise _RangeUnavailableError
+        try:
+            return _read_range(url, start, end, size, lambda: stopped() or cancelled.is_set())
+        except HTTPError as error:
+            try:
+                if error.code == 429:
+                    _note_download_throttle(url, error, 2)
+                    cancelled.set()
+            finally:
+                error.close()
+            raise
 
-    concurrency = _range_concurrency()
+    concurrency = _range_concurrency(counts)
     workers = next(concurrency)
     with (
-        ThreadPoolExecutor(max_workers=_RANGE_WORKER_COUNTS[-1]) as pool,
+        ThreadPoolExecutor(max_workers=counts[-1]) as pool,
         path.open("ab") as stream,
     ):
         try:
-            while offset < size:
+            while offset < end:
                 sample_start = offset
-                sample_end = min(offset + _RANGE_SAMPLE_SIZE, size)
+                sample_end = min(offset + _RANGE_SAMPLE_SIZE, end)
                 ranges = (
-                    (start, min(start + _RANGE_SIZE, sample_end) - 1)
-                    for start in range(offset, sample_end, _RANGE_SIZE)
+                    (start, min(start + range_size, sample_end) - 1)
+                    for start in range(offset, sample_end, range_size)
                 )
                 started_at = monotonic()
                 pending = deque(pool.submit(fetch, *span) for span in islice(ranges, workers))
@@ -349,15 +428,15 @@ def download_verified_file(url, path, *, size, sha256, on_progress=None, stopped
     if stopped():
         raise InterruptedError("Download cancelled.")
     # Keep existing HTTP partials resumable and leave small transfers on the lightweight path.
-    if not offset and size >= _RANGE_MINIMUM_SIZE and _download_xet(
+    if not offset and size >= _RANGE_MINIMUM_SIZE and not _download_cooldown(url) and _download_xet(
         url, path, size, sha256, stopped, on_progress
     ):
         return
-    if size - offset >= _RANGE_MINIMUM_SIZE:
+    if size - offset >= _RANGE_MINIMUM_SIZE and not _download_cooldown(url):
         offset = _download_ranges(url, path, size, offset, digest, stopped, on_progress)
     if offset < size:
         headers = {"Range": f"bytes={offset}-"} if offset else {}
-        with urlopen(Request(url, headers=headers), timeout=60) as response:
+        with _open_download(url, headers, stopped) as response:
             if response.status == 206:
                 content_range = response.headers.get("Content-Range", "")
                 if not content_range.startswith(f"bytes {offset}-"):
