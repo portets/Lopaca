@@ -58,9 +58,9 @@ def image_spans(text, *, streaming=False):
             yield match.start(), match.end(), (source, alt)
 
 
-def _decode_picture(read_image, bounds, *, upscale=False):
+def _decode_picture(read_image, bounds, *, upscale=False, animate_gif=False):
     mime, data = read_image()
-    return decode_image(mime, data, bounds, upscale=upscale)
+    return decode_image(mime, data, bounds, upscale=upscale, animate_gif=animate_gif)
 
 
 def _show_picture_when_mapped(widget, request, loaded, failed):
@@ -136,7 +136,7 @@ class ReplyImages:
                 executor = _image_loader
                 read_image = partial(self.documents.image, source.removeprefix("documents/"))
             self.requests[source] = executor.submit(
-                _decode_picture, read_image, _EXPANDED_IMAGE_SIZE
+                _decode_picture, read_image, _EXPANDED_IMAGE_SIZE, animate_gif=True,
             )
         return self.requests[source]
 
@@ -178,10 +178,12 @@ class MarkdownImage(Gtk.Overlay):
             self.zoom.disconnect(handler)
             self._zoom_handler = None
 
-        def loaded(pixbuf):
+        def loaded(image):
             if self.zoom.get_child() is not status:
                 return
-            original_size = pixbuf.get_width(), pixbuf.get_height()
+            animated = isinstance(image, GdkPixbuf.PixbufAnimation)
+            pixbuf = image.get_static_image() if animated else image
+            original_size = image.get_width(), image.get_height()
             if max(original_size) < _SMALL_IMAGE_EDGE:
                 size = fit_image_size(*original_size, (_SMALL_IMAGE_EDGE,) * 2, upscale=True)
                 expanded_size = fit_image_size(
@@ -191,21 +193,31 @@ class MarkdownImage(Gtk.Overlay):
                 size = fit_image_size(*original_size, _REPLY_IMAGE_SIZE)
                 expanded_size = original_size
 
-            def texture(dimensions):
-                source = pixbuf
+            def texture(frame, dimensions):
                 if dimensions != original_size:
-                    source = pixbuf.scale_simple(*dimensions, GdkPixbuf.InterpType.BILINEAR)
-                return Gdk.Texture.new_for_pixbuf(source)
+                    frame = frame.scale_simple(*dimensions, GdkPixbuf.InterpType.BILINEAR)
+                return Gdk.Texture.new_for_pixbuf(frame)
 
             can_zoom = size != expanded_size
-            preview = texture(size)
-            full = texture(expanded_size) if can_zoom else preview
+            preview = texture(pixbuf, size)
             picture = Gtk.Picture(
                 paintable=preview,
                 content_fit=Gtk.ContentFit.SCALE_DOWN,
                 overflow=Gtk.Overflow.HIDDEN,
                 alternative_text=description,
             )
+            expanded = False
+            if animated:
+                redraw = self._play_gif(
+                    picture, image,
+                    lambda frame: texture(frame, expanded_size if expanded else size),
+                )
+            else:
+                full = texture(pixbuf, expanded_size) if can_zoom else preview
+
+                def redraw():
+                    picture.set_paintable(full if expanded else preview)
+
             self.zoom.set_child(picture)
             self.zoom.set_sensitive(True)
             self.zoom.set_can_focus(can_zoom)
@@ -215,9 +227,10 @@ class MarkdownImage(Gtk.Overlay):
                 return
 
             def zoom(_button):
-                expand = picture.get_paintable() == preview
-                picture.set_paintable(full if expand else preview)
-                self.zoom.set_tooltip_text("Click to shrink" if expand else "Click to enlarge")
+                nonlocal expanded
+                expanded = not expanded
+                redraw()
+                self.zoom.set_tooltip_text("Click to shrink" if expanded else "Click to enlarge")
 
             self.zoom.set_tooltip_text("Click to enlarge")
             self._zoom_handler = self.zoom.connect("clicked", zoom)
@@ -227,6 +240,46 @@ class MarkdownImage(Gtk.Overlay):
                 status.set_text(f"Image unavailable: {description}")
 
         _show_picture_when_mapped(self.zoom, lambda: images.request(source), loaded, failed)
+
+    @staticmethod
+    def _play_gif(picture, animation, texture):
+        iterator = None
+        timer = None
+
+        def redraw():
+            frame = iterator.get_pixbuf() if iterator is not None else animation.get_static_image()
+            picture.set_paintable(texture(frame))
+
+        def schedule():
+            nonlocal timer
+            delay = iterator.get_delay_time()
+            if delay >= 0:
+                timer = GLib.timeout_add(max(20, delay), advance)
+
+        def advance():
+            nonlocal timer
+            timer = None
+            if iterator.advance(None):
+                redraw()
+            schedule()
+            return GLib.SOURCE_REMOVE
+
+        def start(_picture):
+            nonlocal iterator
+            iterator = animation.get_iter(None)
+            redraw()
+            schedule()
+
+        def stop(_picture):
+            nonlocal timer, iterator
+            if timer is not None:
+                GLib.source_remove(timer)
+                timer = None
+            iterator = None
+
+        picture.connect("map", start)
+        picture.connect("unmap", stop)
+        return redraw
 
     def _add_save_button(self, images, source):
         if images.has_matching_image(source):

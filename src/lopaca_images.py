@@ -102,7 +102,7 @@ def read_image(stream, mime):
     return data
 
 
-def decode_image(mime, data, bounds=None, *, upscale=False):
+def decode_image(mime, data, bounds=None, *, upscale=False, animate_gif=False):
     pixbuf, glib = _pixbuf_libraries()
     try:
         loader = pixbuf.PixbufLoader.new_with_mime_type(mime) if mime else pixbuf.PixbufLoader.new()
@@ -117,6 +117,10 @@ def decode_image(mime, data, bounds=None, *, upscale=False):
             loader.write(data)
         finally:
             loader.close()
+        if animate_gif and data.startswith((b"GIF87a", b"GIF89a")):
+            animation = loader.get_animation()
+            if animation is not None and not animation.is_static_image():
+                return animation
         if result := loader.get_pixbuf():
             return result
         raise ValueError("Image has no decodable frame.")

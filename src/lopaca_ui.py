@@ -3118,6 +3118,10 @@ class ChatWindow(Adw.ApplicationWindow):
         dialog.present(self)
         entry.grab_focus()
 
+    def _settings_tab_icon(self, *names):
+        theme = Gtk.IconTheme.get_for_display(self.get_display())
+        return next((name for name in names if theme.has_icon(name)), names[0])
+
     def _show_settings(self, chat_id=None):
         dialog = Adw.PreferencesDialog(
             title="App Settings" if chat_id is None else "Chat Settings",
@@ -3383,7 +3387,13 @@ class ChatWindow(Adw.ApplicationWindow):
             row.set_activatable_widget(link)
             return row
 
-        page = Adw.PreferencesPage(title="About", icon_name="preferences-system-details-symbolic")
+        page = Adw.PreferencesPage(
+            title="About",
+            icon_name=self._settings_tab_icon(
+                "preferences-system-details-symbolic", "help-about-symbolic",
+                "dialog-information-symbolic", "help-browser-symbolic",
+            ),
+        )
         page.add_css_class("about-page")
         about = Adw.PreferencesGroup(title="Lopaca")
         about.add_css_class("about-project")
@@ -3489,6 +3499,8 @@ class ChatWindow(Adw.ApplicationWindow):
         return group
 
     def _offer_optional_features(self):
+        if self.controller.installing_optional_features_for_model_setup():
+            return False
         if self.controller.system_dependencies_pending and system_dependencies_supported():
             return True
         return (
@@ -4801,7 +4813,11 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _knowledge_settings_page(self, dialog):
         page = Adw.PreferencesPage(
-            name="knowledge", title="Knowledge", icon_name="application-x-addon-symbolic",
+            name="knowledge", title="Knowledge",
+            icon_name=self._settings_tab_icon(
+                "application-x-addon-symbolic", "accessories-dictionary-symbolic",
+                "folder-documents-symbolic", "document-open-symbolic",
+            ),
         )
         page.add_css_class("knowledge-page")
         page.connect("map", self._sync_native_scroll)

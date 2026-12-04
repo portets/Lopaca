@@ -781,6 +781,9 @@ class ChatController:
     def optional_features_installed(self):
         return optional_features_ready(self.store.root.parent)
 
+    def installing_optional_features_for_model_setup(self):
+        return self.optional_features_stage is not None and self._pending_default_setup is not None
+
     def _set_system_dependencies_pending(self, pending):
         if self.system_dependencies_pending == pending:
             return
