@@ -7,6 +7,8 @@ DATA_DIR="$HOME/.local/share/lopaca"
 INSTALL_DIR="$DATA_DIR/app"
 APPLICATIONS_DIR="$HOME/.local/share/applications"
 
+bash "$SCRIPT_DIR/lopaca.sh" --check-install
+
 mkdir -p -- "$INSTALL_DIR" "$APPLICATIONS_DIR"
 if [[ ! "$SOURCE_DIR" -ef "$INSTALL_DIR" ]]; then
     cp -- "$SOURCE_DIR"/*.py "$INSTALL_DIR/"

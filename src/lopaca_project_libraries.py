@@ -1107,7 +1107,7 @@ def _project_executable(manager, language):
         missing.insert(0, manager)
     if missing:
         detail = {
-            "gradle": "Install a supported Gradle release. Ubuntu's Gradle 4.4 package is too old.",
+            "gradle": "Install a supported Gradle release. The distro's Gradle 4.4 is too old.",
             "swift": "Install the Swift SDK from swift.org to use Swift Package Manager.",
             "dart": "Install the Dart SDK to use Pub.",
             "flutter": "Install the Flutter SDK to use Flutter's Pub tooling.",
