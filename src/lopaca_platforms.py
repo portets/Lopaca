@@ -9,6 +9,8 @@ from enum import Enum
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 
 class SystemDependency(Enum):
@@ -26,6 +28,7 @@ class SystemDependency(Enum):
     DOTNET = ".NET SDK"
     MAVEN = "Maven and JDK"
     JAVA = "Java JDK"
+    SWIFT = "Swift tools"
     RUBY = "Ruby tools"
     C_CPP_PROJECT = "C/C++ development tools"
 
@@ -64,11 +67,11 @@ _APT_PACKAGES = {
     SystemDependency.C_CPP_PROJECT: ("build-essential", "cmake", "ninja-build", "pkgconf", "git"),
 }
 
-# Ubuntu install offers for every add_libraries language. Other distros can supply their own
-# entries. None on Ubuntu shows the missing-tool warning there.
+# Default install offers for every add_libraries language. Distros can override individual
+# entries. None leaves the missing-tool warning in place.
 # Rust can choose another group when an installation already exists. Gradle can offer the JDK
 # separately if the user has installed Gradle themselves.
-UBUNTU_PROJECT_SYSTEM_DEPENDENCIES = {
+_PROJECT_SYSTEM_DEPENDENCIES = {
     "python": SystemDependency.PYTHON_PROJECT,
     "javascript": SystemDependency.JAVASCRIPT,
     "typescript": SystemDependency.JAVASCRIPT,
@@ -89,8 +92,8 @@ UBUNTU_PROJECT_SYSTEM_DEPENDENCIES = {
     "cpp": SystemDependency.C_CPP_PROJECT,
 }
 _APT_PROJECT_DEPENDENCIES = {
-    "ubuntu": UBUNTU_PROJECT_SYSTEM_DEPENDENCIES,
-    "debian": UBUNTU_PROJECT_SYSTEM_DEPENDENCIES | dict.fromkeys(
+    "ubuntu": _PROJECT_SYSTEM_DEPENDENCIES,
+    "debian": _PROJECT_SYSTEM_DEPENDENCIES | dict.fromkeys(
         ("csharp", "fsharp", "visual-basic"), None,
     ),
 }
@@ -100,6 +103,16 @@ _SUDO = "/usr/bin/sudo"
 _APT_GET = "/usr/bin/apt-get"
 _APT_CACHE = "/usr/bin/apt-cache"
 _DPKG_QUERY = "/usr/bin/dpkg-query"
+_DNF = "/usr/bin/dnf5"
+_RPM = "/usr/bin/rpm"
+
+
+class _SystemProfile(NamedTuple):
+    manager: str
+    packages: dict
+    projects: dict
+    bootstrap: str
+    venv: str
 
 # The uv CLI joined the Ubuntu archive in 26.10.
 _APT_PYTHON_BOOTSTRAP = {
@@ -108,6 +121,50 @@ _APT_PYTHON_BOOTSTRAP = {
         (26, 10): "uv",
     },
     "debian": {(13,): "python3-venv"},
+}
+
+_FEDORA_BUILD_TOOLS = ("gcc", "gcc-c++", "make")
+_FEDORA_PYTHON_BUILD_TOOLS = (*_FEDORA_BUILD_TOOLS, "python3-devel")
+_FEDORA_VENV = "python-pip-wheel"  # venv ships with Python. ensurepip needs the pip wheel.
+_FEDORA_JDK = "java-25-openjdk-devel"
+_FEDORA_PACKAGES = {
+    SystemDependency.DESKTOP_RUNTIME: ("python3-gobject", "gtk4", "libadwaita"),
+    SystemDependency.TESSERACT: ("tesseract", "tesseract-langpack-eng"),
+    SystemDependency.PYTHON_VENV: (_FEDORA_VENV,),
+    SystemDependency.PYTHON_BUILD_TOOLS: _FEDORA_PYTHON_BUILD_TOOLS,
+    SystemDependency.PYTHON_PROJECT: (_FEDORA_VENV, *_FEDORA_PYTHON_BUILD_TOOLS),
+    SystemDependency.JAVASCRIPT: ("nodejs", "nodejs-npm", *_FEDORA_BUILD_TOOLS, "python3"),
+    SystemDependency.RUST_DISTRO_TOOLS: (
+        "rust", "cargo", *_FEDORA_BUILD_TOOLS, "pkgconf-pkg-config",
+    ),
+    SystemDependency.RUSTUP_FIRST_INSTALL: ("rustup", *_FEDORA_BUILD_TOOLS, "pkgconf-pkg-config"),
+    SystemDependency.RUSTUP_EXISTING: (*_FEDORA_BUILD_TOOLS, "pkgconf-pkg-config"),
+    SystemDependency.GO: ("golang", *_FEDORA_BUILD_TOOLS, "git"),
+    SystemDependency.PHP: (
+        "php-cli", "composer", "php-mbstring", "php-xml", "php-pecl-zip", "unzip",
+    ),
+    SystemDependency.DOTNET: ("dotnet-sdk-10.0",),
+    SystemDependency.MAVEN: ("maven", _FEDORA_JDK),
+    SystemDependency.JAVA: (_FEDORA_JDK,),
+    SystemDependency.SWIFT: ("swift-lang", "git"),
+    SystemDependency.RUBY: (
+        "ruby", "rubygem-bundler", "ruby-devel", *_FEDORA_BUILD_TOOLS, "pkgconf-pkg-config",
+    ),
+    SystemDependency.C_CPP_PROJECT: (
+        *_FEDORA_BUILD_TOOLS, "cmake", "ninja-build", "pkgconf-pkg-config", "git",
+    ),
+}
+_FEDORA_PROJECT_DEPENDENCIES = _PROJECT_SYSTEM_DEPENDENCIES | {
+    "swift": SystemDependency.SWIFT,
+}
+_FEDORA_RELEASE_PACKAGES = {
+    **dict.fromkeys(((41,), (42,), (43,), (45,)), _FEDORA_PACKAGES),
+    (44,): _FEDORA_PACKAGES | {
+        # These packages supply the unversioned node and npm commands on Fedora 44.
+        SystemDependency.JAVASCRIPT: (
+            "nodejs24-bin", "nodejs24-npm-bin", *_FEDORA_BUILD_TOOLS, "python3",
+        ),
+    },
 }
 
 
@@ -175,14 +232,8 @@ def _apt_derivative_base(release):
     return distro, version
 
 
-def _apt_profile():
-    if sys.platform != "linux" or Path("/.flatpak-info").exists() or os.environ.get("SNAP"):
-        return None
+def _apt_profile(release):
     if not all(os.access(path, os.X_OK) for path in (_APT_GET, _DPKG_QUERY)):
-        return None
-    try:
-        release = platform.freedesktop_os_release()
-    except OSError:
         return None
     distro = release.get("ID")
     version = release.get("VERSION_ID", "")
@@ -193,23 +244,96 @@ def _apt_profile():
         distro, version = base
     bootstrap = _release_profile(_APT_PYTHON_BOOTSTRAP[distro], version)
     if bootstrap:
-        return distro, bootstrap
+        return _SystemProfile(
+            "apt", _APT_PACKAGES, _APT_PROJECT_DEPENDENCIES[distro], bootstrap, "python3-venv",
+        )
+    return None
+
+
+def _dnf_query(*args, timeout=15):
+    try:
+        result = subprocess.run(
+            [_DNF, *args], capture_output=True, text=True, errors="replace",
+            env={**os.environ, "LC_ALL": "C"}, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def _dnf_config_values(option):
+    lines = _dnf_query(option, timeout=5).splitlines()
+    return {
+        name.strip(): value.strip()
+        for name, sep, value in (line.partition("=") for line in lines)
+        if sep and name.strip()
+    }
+
+
+@lru_cache(maxsize=1)
+def _fedora_derivative_version():
+    # Query DNF's effective config so repo overrides and vendor config paths are honored.
+    repo = _dnf_config_values("--dump-repo-config=fedora")
+    if repo.get("enabled", "").lower() not in {"1", "true", "yes", "on"}:
+        return ""
+    try:
+        official_source = any(
+            urlsplit(url).hostname in {
+                "mirrors.fedoraproject.org", "download.fedoraproject.org",
+                "dl.fedoraproject.org", "archives.fedoraproject.org",
+            }
+            for option in ("metalink", "mirrorlist", "baseurl")
+            for url in repo.get(option, "").split()
+        )
+    except ValueError:
+        return ""
+    if not official_source:
+        return ""
+    return _dnf_config_values("--dump-variables").get("releasever", "")
+
+
+def _fedora_profile(release):
+    # Atomic images need package layering, which is a different installation workflow.
+    if Path("/run/ostree-booted").exists() or not all(
+        os.access(path, os.X_OK) for path in (_DNF, _RPM)
+    ):
+        return None
+    version = (
+        release.get("VERSION_ID", "") if release.get("ID") == "fedora"
+        else _fedora_derivative_version()
+    )
+    if packages := _release_profile(_FEDORA_RELEASE_PACKAGES, version):
+        return _SystemProfile("dnf", packages, _FEDORA_PROJECT_DEPENDENCIES, "uv", _FEDORA_VENV)
+    return None
+
+
+def _system_profile():
+    if sys.platform != "linux" or Path("/.flatpak-info").exists() or os.environ.get("SNAP"):
+        return None
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        return None
+    if release.get("ID") == "fedora" or "fedora" in release.get("ID_LIKE", "").split():
+        return _fedora_profile(release)
+    return _apt_profile(release)
     return None
 
 
 def system_dependencies_supported():
-    return _apt_profile() is not None and bool(_apt_authorizations())
+    return _system_profile() is not None and bool(_package_authorizations())
 
 
 def project_system_dependency(language):
-    if profile := _apt_profile():
-        distro, _ = profile
-        return _APT_PROJECT_DEPENDENCIES[distro][language]
+    if profile := _system_profile():
+        return profile.projects[language]
     return None
 
 
 def system_dependency_packages(dependency):
-    return _APT_PACKAGES[dependency] if system_dependencies_supported() else ()
+    if (profile := _system_profile()) and _package_authorizations():
+        return profile.packages.get(dependency, ())
+    return ()
 
 
 def _apt_packages_available(packages):
@@ -231,7 +355,24 @@ def _apt_packages_available(packages):
 
 
 def system_dependency_available(dependency):
-    return _apt_packages_available(system_dependency_packages(dependency))
+    profile = _system_profile()
+    if not profile or not _package_authorizations():
+        return False
+    return _packages_available(profile, profile.packages.get(dependency, ()))
+
+
+def _packages_available(profile, packages):
+    if profile.manager == "dnf":
+        if not packages:
+            return False
+        try:
+            missing = _missing_packages(profile, packages)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return not missing or set(missing).issubset(_dnf_query(
+            "--quiet", "repoquery", "--available", "--queryformat", "%{name}\\n", *missing,
+        ).splitlines())
+    return _apt_packages_available(packages)
 
 
 def rust_executable(name):
@@ -265,25 +406,41 @@ def install_system_dependencies(
     stopped, dependencies=RECOMMENDED_SYSTEM_DEPENDENCIES, *, python_bootstrap=False,
     allow_terminal=False,
 ):
-    """Install missing APT packages with one graphical authorization."""
+    """Install missing distro packages with one authorization."""
     if stopped():
         return
-    profile = _apt_profile()
+    profile = _system_profile()
     if profile is None:
         raise RuntimeError("Automatic system dependency installation is unavailable here.")
-    _, bootstrap_package = profile
-
     packages = tuple(dict.fromkeys(
-        package for dependency in dependencies for package in _APT_PACKAGES[dependency]
+        package for dependency in dependencies for package in profile.packages[dependency]
     ))
     if python_bootstrap:
-        if bootstrap_package == "uv" and not _apt_packages_available(("uv",)):
-            bootstrap_package = "python3-venv"
+        bootstrap_package = profile.bootstrap
+        if bootstrap_package == "uv" and not _packages_available(profile, ("uv",)):
+            bootstrap_package = profile.venv
         if bootstrap_package not in packages:
             packages += (bootstrap_package,)
-    missing = _missing_apt_packages(packages)
+    missing = _missing_packages(profile, packages)
     if not stopped() and missing:
-        _install_apt_packages(missing, allow_terminal)
+        command = (
+            (_DNF, "--assumeyes", "install", "--", *missing)
+            if profile.manager == "dnf" else _apt_install_command(missing)
+        )
+        _install_packages(command, allow_terminal)
+
+
+def _missing_packages(profile, packages):
+    if profile.manager == "apt":
+        return _missing_apt_packages(packages)
+    if not packages:
+        return []
+    installed = subprocess.run(
+        [_RPM, "-q", "--qf", "%{NAME}\\n", "--", *packages],
+        capture_output=True, text=True, errors="replace", timeout=5,
+    )
+    names = set(installed.stdout.splitlines())
+    return [name for name in packages if name not in names]
 
 
 def _missing_apt_packages(packages):
@@ -299,7 +456,7 @@ def _missing_apt_packages(packages):
     return [name for name in packages if f"installed {name}" not in statuses]
 
 
-def _apt_authorizations(allow_terminal=False):
+def _package_authorizations(allow_terminal=False):
     if os.geteuid() == 0:
         return [()]
     pkexec = os.access(_PKEXEC, os.X_OK)
@@ -315,13 +472,9 @@ def _apt_authorizations(allow_terminal=False):
     return commands
 
 
-def _install_apt_packages(packages, allow_terminal):
-    authorizations = _apt_authorizations(allow_terminal)
-    if not authorizations:
-        raise RuntimeError("System package installation needs Polkit or administrator access.")
-    show_output = allow_terminal and sys.stderr.isatty()
+def _apt_install_command(packages):
     # Elevate only this fixed APT transaction. Polkit or sudo handles credentials.
-    command = (
+    return (
         "/usr/bin/sh", "-c",
         f'apt() {{ {_APT_GET} -o Acquire::Retries=1 -o Acquire::http::Timeout=30 '
         '-o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=60 "$@"; }\n'
@@ -329,6 +482,13 @@ def _install_apt_packages(packages, allow_terminal):
         'DEBIAN_FRONTEND=noninteractive apt install -y --no-remove -- "$@" || exit 100',
         "lopaca-system-dependencies", *packages,
     )
+
+
+def _install_packages(command, allow_terminal):
+    authorizations = _package_authorizations(allow_terminal)
+    if not authorizations:
+        raise RuntimeError("System package installation needs Polkit or administrator access.")
+    show_output = allow_terminal and sys.stderr.isatty()
     for authorization in authorizations:
         graphical = "--disable-internal-agent" in authorization
         result = subprocess.run(
@@ -370,13 +530,14 @@ def _desktop_setup(command):
         return
     if command not in ("can-install-desktop", "install-desktop"):
         raise RuntimeError("Unknown desktop setup command.")
-    if _apt_profile() is None:
+    profile = _system_profile()
+    if profile is None:
         raise RuntimeError("Lopaca has no automatic desktop dependency installer for this distro.")
     if Path(sys.executable).resolve() != Path("/usr/bin/python3").resolve():
         raise RuntimeError("The distro's GTK packages provide bindings for /usr/bin/python3.")
-    if not _apt_authorizations(allow_terminal=True):
+    if not _package_authorizations(allow_terminal=True):
         raise RuntimeError("Installing system packages requires Polkit or a terminal with sudo.")
-    if not _missing_apt_packages(_APT_PACKAGES[SystemDependency.DESKTOP_RUNTIME]):
+    if not _missing_packages(profile, profile.packages[SystemDependency.DESKTOP_RUNTIME]):
         raise RuntimeError("The distro's desktop packages are already installed.")
     if command == "install-desktop":
         install_system_dependencies(
@@ -387,5 +548,5 @@ def _desktop_setup(command):
 if __name__ == "__main__":
     try:
         _desktop_setup(sys.argv[1] if len(sys.argv) == 2 else "")
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         sys.exit(str(error))
