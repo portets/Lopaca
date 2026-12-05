@@ -631,13 +631,14 @@ class WebSearch:
 
     def __init__(
         self, stopped, *, vector_rank=None, context_capacity=None, user_question="",
-        previous_sources=(), on_evidence=None,
+        previous_sources=(), on_evidence=None, on_import_error=None,
     ):
         self.stopped = stopped
         self.vector_rank = partial(vector_rank, cache={}) if vector_rank else None
         self.user_question = user_question[:450]
         self.previous_sources = previous_sources[:1]
         self.on_evidence = on_evidence
+        self.on_import_error = on_import_error
         self.titles = {}
         self.news_metadata = {}
         self.pages = {}
@@ -709,6 +710,8 @@ class WebSearch:
                 ) or self._search(query, focus, links_only)
         except ImportError as exc:
             logging.getLogger(__name__).exception("Could not import optional web search libraries")
+            if self.on_import_error:
+                self.on_import_error(exc)
             raise OSError(
                 "Web search libraries could not load. Reinstall Optional Features."
             ) from exc

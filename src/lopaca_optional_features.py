@@ -83,10 +83,32 @@ print(json.dumps(missing))
 """
 
 
+def _environment_matches_python(environment, version):
+    try:
+        lines = (environment / "pyvenv.cfg").read_text().splitlines()
+    except (OSError, UnicodeError):
+        return False
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() in {"version", "version_info"}:
+            return value.strip().split(".")[:2] == [str(part) for part in version]
+    return False
+
+
+def _environment_needs_rebuild(environment, version):
+    return (
+        (environment / "pyvenv.cfg").exists() or (environment / ".lopaca-ready").exists()
+    ) and not _environment_matches_python(environment, version)
+
+
 def optional_python(folder):
     environment = folder / ".venv"
     python = environment / "bin" / "python"
-    if (environment / ".lopaca-ready").is_file() and os.access(python, os.X_OK):
+    if (
+        (environment / ".lopaca-ready").is_file()
+        and os.access(python, os.X_OK)
+        and _environment_matches_python(environment, sys.version_info[:2])
+    ):
         return python
     return None
 
@@ -102,6 +124,19 @@ def launch_with_optional_python(folder):
     python = optional_python(folder)
     if python and Path(sys.prefix).resolve() != python.parent.parent.resolve():
         os.execv(python, [str(python), *sys.argv])
+
+
+def _python_hexversion(executable):
+    result = subprocess.run(
+        [executable, "-I", "-S", "-c", "import sys; print(sys.hexversion)"],
+        capture_output=True, text=True, check=True, timeout=5,
+    )
+    return int(result.stdout.strip())
+
+
+def python_runtime_changed():
+    """Detect a system package transaction replacing the interpreter on disk."""
+    return _python_hexversion(sys.executable) != sys.hexversion
 
 
 def activate_optional_packages(folder):
@@ -176,11 +211,11 @@ _UV_SETUP_ERRORS = (OSError, ValueError, RuntimeError, HTTPException, TarError,
                     subprocess.TimeoutExpired)
 
 
-def _create_uv_environment(uv, environment, progress):
+def _create_uv_environment(uv, environment, progress, system_python, rebuild):
     progress("Installing")
     _run([
-        uv, "venv", "--no-python-downloads", "--allow-existing",
-        "--python", str(Path(sys.executable).resolve()), "--system-site-packages",
+        uv, "venv", "--no-python-downloads", "--clear" if rebuild else "--allow-existing",
+        "--python", system_python, "--system-site-packages",
         str(environment),
     ])
 
@@ -189,9 +224,11 @@ def prepare_optional_uv(folder, stopped, progress):
     if stopped():
         return None
     environment = folder / ".venv"
+    system_python = str(Path(sys.executable).resolve())
+    rebuild = _environment_needs_rebuild(environment, sys.version_info[:2])
     if uv := which("uv"):
         try:
-            _create_uv_environment(uv, environment, progress)
+            _create_uv_environment(uv, environment, progress, system_python, rebuild)
             return uv
         except _UV_SETUP_ERRORS:
             logging.debug("Could not use system uv.", exc_info=True)
@@ -202,7 +239,7 @@ def prepare_optional_uv(folder, stopped, progress):
             progress("Downloading")
         uv = str(_install_uv(folder, stopped))
         if not stopped():
-            _create_uv_environment(uv, environment, progress)
+            _create_uv_environment(uv, environment, progress, system_python, rebuild)
             return uv
     except _UV_SETUP_ERRORS:
         logging.debug("Could not prepare Lopaca's uv binary.", exc_info=True)
@@ -215,12 +252,17 @@ def install_optional_features(folder, stopped, progress, *, uv, python_package=N
     environment = folder / ".venv"
     python = environment / "bin" / "python"
     system_python = str(Path(sys.executable).resolve())
-    if not uv and (system_uv := which("uv")):
+    # System packages may have changed Python after prepare_optional_uv ran.
+    hexversion = _python_hexversion(system_python)
+    version = (hexversion >> 24, (hexversion >> 16) & 0xff)
+    rebuild = _environment_needs_rebuild(environment, version)
+    if (not uv or rebuild) and (available_uv := uv or which("uv")):
         try:
-            _create_uv_environment(system_uv, environment, progress)
-            uv = system_uv
+            _create_uv_environment(available_uv, environment, progress, system_python, rebuild)
+            uv = available_uv
         except _UV_SETUP_ERRORS:
             logging.debug("Could not use system uv. Trying Python venv.", exc_info=True)
+            uv = None
     if uv:
         installer = [uv, "pip", "install", "--python", str(python)]
     else:
@@ -228,7 +270,10 @@ def install_optional_features(folder, stopped, progress, *, uv, python_package=N
             return
         progress("Installing")
         try:
-            _run([system_python, "-m", "venv", "--system-site-packages", str(environment)])
+            command = [system_python, "-m", "venv", "--system-site-packages"]
+            if rebuild:
+                command.append("--clear")
+            _run([*command, str(environment)])
         except RuntimeError as exc:
             if "ensurepip is not available" in str(exc) or "No module named venv" in str(exc):
                 raise MissingDependencyError(

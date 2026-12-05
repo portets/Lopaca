@@ -8,6 +8,7 @@ import re
 import secrets
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from contextlib import closing, suppress
@@ -1034,6 +1035,9 @@ class LlamaClient:
                 stopped, vector_rank=web_vector_rank, context_capacity=self.context_capacity,
                 user_question=context_user_content or "",
                 previous_sources=previous_web_sources, on_evidence=on_web_evidence,
+                on_import_error=lambda exc: self._capture.write(
+                    "web_import_error", traceback="".join(traceback.format_exception(exc)),
+                ),
             )
 
             def web_enabled():

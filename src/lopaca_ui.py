@@ -1214,12 +1214,22 @@ class ChatWindow(Adw.ApplicationWindow):
         style_manager.connect("notify", self._message_theme_changed)
         self.get_settings().connect("notify::gtk-theme-name", self._message_theme_changed)
         self._sync_user_message_color()
-        controller.attach(self)
-        self._welcome_pending = controller.first_launch
+        resume_setup = app.resume_first_model_setup
+        app.resume_first_model_setup = False
+        controller.attach(self, resume_first_model_setup=resume_setup)
+        self._welcome_pending = controller.first_launch and not resume_setup
         self.connect("map", self._start_date_timer)
         self.connect("map", lambda *_: self.update_first_launch())
         self.connect("unmap", lambda *_: GLib.source_remove(self._date_timer))
         self.add_tick_callback(self._scroll_initial_chat)
+
+    def restart_first_model_setup(self):
+        if self.prompt_text() or self._background_activities or self._running_commands:
+            return False
+        app = self.get_application()
+        app.restart_first_model_setup = True
+        app.quit()
+        return True
 
     def _start_date_timer(self, *_):
         self._refresh_message_dates()
@@ -5598,9 +5608,11 @@ class ChatWindow(Adw.ApplicationWindow):
 
 
 class Lopaca(Adw.Application):
-    def __init__(self, controller):
+    def __init__(self, controller, *, resume_first_model_setup=False):
         super().__init__(application_id="app.lopaca.Lopaca")
         self.controller = controller
+        self.resume_first_model_setup = resume_first_model_setup
+        self.restart_first_model_setup = False
         self._update_check_timer = None
         GLib.set_application_name("Lopaca")
 

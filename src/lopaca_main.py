@@ -3,9 +3,11 @@
 
 import json
 import logging
+import os
 import re
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -69,6 +71,7 @@ from lopaca_optional_features import (
     optional_features_ready,
     optional_python,
     prepare_optional_uv,
+    python_runtime_changed,
 )
 from lopaca_packs import load_catalog, optional_numpy, pack_update_available
 from lopaca_platforms import (
@@ -323,7 +326,7 @@ class ChatController:
             ),
         )
 
-    def attach(self, view):
+    def attach(self, view, *, resume_first_model_setup=False):
         self.view = view
         self.store.ensure()
         with suppress(OSError, ValueError):
@@ -381,7 +384,9 @@ class ChatController:
             and model_download_path(folder, key).is_file()
             and (not config.get("model") or configured_model == model_path(folder, key))
         ]
-        if (
+        if resume_first_model_setup:
+            self.download_default_model()
+        elif (
             not self.external_model_server
             and partials
             and not pending
@@ -820,11 +825,11 @@ class ChatController:
             self.optional_features_stage = stage
             self.view.refresh_optional_features()
 
-        def finish(system_error, python_error):
+        def finish(system_error, python_error, runtime_changed):
             pending = self._pending_default_setup
             folder = self.store.root.parent
             active = False
-            if python_features:
+            if python_features and not runtime_changed:
                 try:
                     active = activate_optional_packages(folder)
                 except Exception:
@@ -834,6 +839,23 @@ class ChatController:
             if system_dependencies and not system_error:
                 self._set_system_dependencies_pending(False)
             set_stage(None)
+            if runtime_changed:
+                if (
+                    pending is False and self.first_launch and not self.busy
+                    and not self.connected and not self.model_server.running_config
+                    and not self._drafts and not self._draft_attachments
+                    and not system_error and not python_error
+                    and self.view.restart_first_model_setup()
+                ):
+                    return
+                message = (
+                    "System packages updated Python while Lopaca was running. "
+                    "Restart Lopaca to load the updated runtime."
+                )
+                self.view._show_alert("Restart Lopaca", message)
+                if on_complete is not None:
+                    on_complete(message)
+                    return
             if pending is not None:
                 self._pending_default_setup = None
                 self.download_default_model(reconfigure=pending)
@@ -851,7 +873,7 @@ class ChatController:
                 )
             elif dependency and not python_features:
                 self.view.notify(f"{dependency.value} installed.")
-                if on_installed:
+                if on_installed and not runtime_changed:
                     on_installed()
             if python_error:
                 message = str(python_error)
@@ -865,11 +887,11 @@ class ChatController:
                         python_package=python_package, on_installed=on_installed,
                     ),
                 )
-            elif python_package:
+            elif python_package and not runtime_changed:
                 self.view.notify(f"{python_package} installed.")
                 if on_installed:
                     on_installed()
-            elif python_features and self.optional_features_installed():
+            elif python_features and not runtime_changed and self.optional_features_installed():
                 self.view.notify(
                     "Optional features installed."
                     if active
@@ -878,6 +900,7 @@ class ChatController:
 
         def run():
             system_error = python_error = None
+            runtime_changed = False
             progress = partial(self.view.dispatch, set_stage)
             uv = (
                 prepare_optional_uv(self.store.root.parent, stopped, progress)
@@ -899,6 +922,10 @@ class ChatController:
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     logging.warning("System dependency setup failed: %s", exc)
                     system_error = str(exc)
+                try:
+                    runtime_changed = python_runtime_changed()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    logging.exception("Could not check Python after installing system dependencies")
             if python_features and not stopped() and (on_complete is None or not system_error):
                 try:
                     install_optional_features(
@@ -909,7 +936,7 @@ class ChatController:
                     logging.exception("Optional feature setup failed")
                     python_error = exc
             if not stopped():
-                self.view.dispatch(finish, system_error, python_error)
+                self.view.dispatch(finish, system_error, python_error, runtime_changed)
 
         set_stage("Installing")
         threading.Thread(target=run, daemon=True).start()
@@ -4008,7 +4035,13 @@ def main():
         launch_with_optional_python(APP_DIR)
     from lopaca_ui import Lopaca
 
-    Lopaca(ChatController(Settings())).run(None)
+    resume_first_model_setup = "--resume-first-model-setup" in sys.argv
+    app = Lopaca(ChatController(Settings()), resume_first_model_setup=resume_first_model_setup)
+    app.run(None)
+    if app.restart_first_model_setup:
+        os.execv(sys.executable, [
+            sys.executable, sys.argv[0], "--resume-first-model-setup",
+        ])
 
 
 if __name__ == "__main__":
