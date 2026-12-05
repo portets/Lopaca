@@ -17,6 +17,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from lopaca_media import MODEL_VIDEO_FPS
 from lopaca_settings import (
     APP_DIR,
     MODEL_DOWNLOADS,
@@ -480,6 +481,15 @@ class ModelServer:
     def _launch(self, args, config):
         self._output.clear()
         self._state("Starting llama-server…")
+        environment = os.environ.copy()
+        # Older builds can ignore the environment default without rejecting the launch.
+        environment.setdefault("LLAMA_ARG_VIDEO_FPS", str(MODEL_VIDEO_FPS))
+        if (
+            config.get("vision_family") or config.get("load_vision") is False
+            or config.get("vision_fallback")
+        ):
+            environment.pop("LLAMA_ARG_MMPROJ", None)
+            environment.pop("LLAMA_ARG_MMPROJ_URL", None)
         with self._lock:
             if self._closed.is_set():
                 return False
@@ -489,18 +499,7 @@ class ModelServer:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                env=(
-                    {
-                        key: value
-                        for key, value in os.environ.items()
-                        if key not in {"LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL"}
-                    }
-                    if (
-                        config.get("vision_family") or config.get("load_vision") is False
-                        or config.get("vision_fallback")
-                    )
-                    else None
-                ),
+                env=environment,
             )
             self._config = config
             self._gpu_offload = None

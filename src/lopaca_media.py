@@ -6,6 +6,7 @@ import math
 import re
 import subprocess
 from contextlib import closing
+from dataclasses import dataclass
 from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
@@ -17,11 +18,15 @@ from urllib.parse import unquote, urlsplit
 from lopaca_platforms import MissingDependencyError, SystemDependency
 
 IMAGE_SIZE_LIMIT = 16 * 1024 * 1024
+MODEL_IMAGE_MAX_EDGE = 1024
 VIDEO_SIZE_LIMIT = 512 * 1024 * 1024
 # Keep base64 requests and the model's video decoding budget bounded.
 VIDEO_REQUEST_LIMIT = 16 * 1024 * 1024
 VIDEO_DURATION_LIMIT = 30
-_VIDEO_SAMPLE_DURATION = 12
+MODEL_VIDEO_FPS = 1
+VIDEO_INPUT_EDGE = 512
+VIDEO_RETRY_EDGES = (256, 160)
+VIDEO_SAMPLE_DURATION = 12
 _VIDEO_LONG_EDGE = 4096
 _VIDEO_SHORT_EDGE = 2160
 _VIDEO_TYPES = {".mp4": ("video/mp4", "mov"), ".webm": ("video/webm", "matroska")}
@@ -97,6 +102,15 @@ class VideoLimitError(ValueError):
     """A short media-limit notice suitable for the status area."""
 
 
+@dataclass(frozen=True)
+class VideoSample:
+    data: bytes
+    start_seconds: float
+    end_seconds: float
+    duration: float
+    compact: bool
+
+
 def check_video_size(size):
     if size > VIDEO_SIZE_LIMIT:
         raise VideoLimitError("File size too large")
@@ -114,21 +128,27 @@ def _missing_video_tools():
     )
 
 
-def _sample_video(stream, demuxer, ffmpeg, duration, target, size_limit):
+def _sample_video(
+    stream, demuxer, ffmpeg, start, duration, target, size_limit, frame_size, *, audio,
+):
     with TemporaryDirectory(prefix="lopaca-video-") as staging:
-        path = Path(staging) / "sample.webm"
+        # MP4 records the frame count. The server can use the supplied frames instead
+        # of estimating the count and resampling a low-frame-rate WebM.
+        path = Path(staging) / "sample.mp4"
+        audio_args = ("-map", "0:a:0", "-c:a", "aac", "-b:a", "64k") if audio else ("-an",)
         try:
             subprocess.run(
                 [
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-threads", "2",
-                    *_video_input(demuxer),
-                    "-map", "0:V:0", "-an", "-sn", "-dn", "-vf",
-                    f"setpts=(PTS-STARTPTS)*{target / duration:.10f},fps=4,"
-                    "scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease:"
+                    "-ss", f"{start:.9f}", *_video_input(demuxer),
+                    "-map", "0:V:0", *audio_args, "-sn", "-dn", "-vf",
+                    f"trim=duration={duration},setpts=(PTS-STARTPTS)*{target / duration:.10f},"
+                    f"fps={MODEL_VIDEO_FPS}:round=up,"
+                    f"scale='min({frame_size},iw)':'min({frame_size},ih)':"
+                    "force_original_aspect_ratio=decrease:"
                     "force_divisible_by=2",
-                    "-threads", "2", "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "6",
-                    "-pix_fmt", "yuv420p", "-crf", "33", "-b:v", "256k",
-                    "-t", str(target), "-fs", str(size_limit),
+                    "-threads", "2", "-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p",
+                    "-t", f"{target:.9f}", "-fs", str(size_limit), "-movflags", "+faststart",
                     str(path),
                 ],
                 stdin=stream, capture_output=True, check=True, timeout=120,
@@ -139,7 +159,7 @@ def _sample_video(stream, demuxer, ffmpeg, duration, target, size_limit):
             raise ValueError("Could not prepare a shorter video sample.") from exc
     if len(sample) >= size_limit:
         raise VideoLimitError("File size too large")
-    return validate_video_container("video/webm", sample)
+    return validate_video_container("video/mp4", sample)
 
 
 def _video_input(demuxer):
@@ -216,33 +236,42 @@ def check_video_attachment(path):
             _probe_video(stream, demuxer, probe)
 
 
-def read_video(stream, name, size, *, size_limit, duration_limit, local_decoder):
+def read_video(
+    stream, name, size, *, size_limit, duration_limit, sample_edge=None,
+    start_seconds=0, end_seconds=None,
+):
     check_video_size(size)
     if size_limit <= 0:
         raise VideoLimitError("File size too large")
     if duration_limit <= 0:
         raise VideoLimitError("Video too long")
-    mime, demuxer = _VIDEO_TYPES[Path(name).suffix.lower()]
+    _, demuxer = _VIDEO_TYPES[Path(name).suffix.lower()]
     probe, ffmpeg = which("ffprobe"), which("ffmpeg")
-    if not probe or (local_decoder and not ffmpeg):
+    if not probe or not ffmpeg:
         raise _missing_video_tools()
-    duration, _, _, _ = _probe_video(stream, demuxer, probe)
+    duration, has_audio, _, _ = _probe_video(stream, demuxer, probe)
     if not duration:
         raise ValueError("Could not determine the video duration.")
+    if type(start_seconds) not in (int, float) or not 0 <= start_seconds < duration:
+        raise ValueError(f"Start time must be between 0 and {duration:.3f} seconds.")
+    if end_seconds is not None and (
+        type(end_seconds) not in (int, float)
+        or not start_seconds < end_seconds < math.inf
+    ):
+        raise ValueError("End time must be greater than start time and finite.")
+    end = duration if end_seconds is None else min(end_seconds, duration)
+    span = end - start_seconds
     stream.seek(0)
-    if size <= size_limit and duration <= duration_limit:
-        data = stream.read(size_limit + 1)
-        if len(data) > size_limit:
-            raise VideoLimitError("File size too large")
-        return mime, validate_video_container(mime, data), duration, None
-    if not ffmpeg:
-        raise _missing_video_tools()
-    target = min(duration, duration_limit, _VIDEO_SAMPLE_DURATION)
-    if target < 0.5:
-        reason = "Video too long" if duration > duration_limit else "File size too large"
-        raise VideoLimitError(reason)
-    sample = _sample_video(stream, demuxer, ffmpeg, duration, target, size_limit)
-    return "video/webm", sample, target, duration
+    compact = sample_edge is not None or size > size_limit or span > duration_limit
+    target = min(span, duration_limit, VIDEO_SAMPLE_DURATION) if compact else span
+    if span > duration_limit and target < 0.5:
+        raise VideoLimitError("Video too long")
+    edge = sample_edge or (VIDEO_RETRY_EDGES[0] if compact else VIDEO_INPUT_EDGE)
+    sample = _sample_video(
+        stream, demuxer, ffmpeg, start_seconds, span, target, size_limit, edge,
+        audio=has_audio and not compact,
+    )
+    return VideoSample(sample, start_seconds, end, target, compact)
 
 
 def web_image_filename(url, extensions=()):
@@ -280,16 +309,23 @@ def read_image(stream, mime):
 
 
 def decode_image(mime, data, bounds=None, *, upscale=False, animate_gif=False):
+    image, _ = _decode_image(mime, data, bounds, upscale=upscale, animate_gif=animate_gif)
+    return image
+
+
+def _decode_image(mime, data, bounds, *, upscale=False, animate_gif=False):
     pixbuf, glib = _pixbuf_libraries()
+    original_size = None
+
+    def size_prepared(decoder, width, height):
+        nonlocal original_size
+        original_size = width, height
+        if bounds is not None:
+            decoder.set_size(*fit_image_size(width, height, bounds, upscale=upscale))
+
     try:
         loader = pixbuf.PixbufLoader.new_with_mime_type(mime) if mime else pixbuf.PixbufLoader.new()
-        if bounds is not None:
-            loader.connect(
-                "size-prepared",
-                lambda decoder, width, height: decoder.set_size(
-                    *fit_image_size(width, height, bounds, upscale=upscale)
-                ),
-            )
+        loader.connect("size-prepared", size_prepared)
         try:
             loader.write(data)
         finally:
@@ -297,9 +333,9 @@ def decode_image(mime, data, bounds=None, *, upscale=False, animate_gif=False):
         if animate_gif and data.startswith((b"GIF87a", b"GIF89a")):
             animation = loader.get_animation()
             if animation is not None and not animation.is_static_image():
-                return animation
+                return animation, original_size
         if result := loader.get_pixbuf():
-            return result
+            return result, original_size
         raise ValueError("Image has no decodable frame.")
     except glib.Error as exc:
         raise ValueError(f"Could not decode image: {exc}") from exc
@@ -313,7 +349,22 @@ def fit_image_size(width, height, bounds, *, upscale=False):
 
 
 def image_to_png(mime, data):
-    image = decode_image(mime, data)
+    return _encode_png(decode_image(mime, data))
+
+
+def image_for_model(mime, data):
+    bounds = (MODEL_IMAGE_MAX_EDGE, MODEL_IMAGE_MAX_EDGE)
+    image, original_size = _decode_image(mime, data, bounds)
+    size = image.get_width(), image.get_height()
+    if mime in NATIVE_IMAGE_MIMES and original_size == size and max(size) <= MODEL_IMAGE_MAX_EDGE:
+        return mime, data
+    if max(size) > MODEL_IMAGE_MAX_EDGE:
+        pixbuf, _ = _pixbuf_libraries()
+        image = image.scale_simple(*fit_image_size(*size, bounds), pixbuf.InterpType.BILINEAR)
+    return "image/png", _encode_png(image)
+
+
+def _encode_png(image):
     _, glib = _pixbuf_libraries()
     try:
         _, encoded = image.save_to_bufferv("png", ["compression"], ["1"])
@@ -357,7 +408,7 @@ def pdf_page_image(source, number):
                     width, height = page.get_size()
                     if width <= 0 or height <= 0:
                         raise ValueError("The PDF page has an invalid size.")
-                    scale = min(2.5, 2048 / max(width, height))
+                    scale = min(2.5, MODEL_IMAGE_MAX_EDGE / max(width, height))
                     with (
                         closing(page.render(
                             scale=scale, rev_byteorder=True,

@@ -28,10 +28,11 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from lopaca_media import (
-    NATIVE_IMAGE_MIMES,
+    VIDEO_REQUEST_LIMIT,
+    VIDEO_SAMPLE_DURATION,
     check_video_size,
+    image_for_model,
     image_mime_type,
-    image_to_png,
     pdf_page_image,
     pdf_page_reference,
     read_image,
@@ -415,6 +416,18 @@ VIEW_IMAGE_TOOL = _tool(
     ["path"],
 )
 
+VIEW_VIDEO_TOOL = _tool(
+    "view_video",
+    "Inspect an MP4 or WebM in this chat's documents/ or projects/ folder. Use timestamps "
+    "to inspect a short section, or omit them to sample across the whole clip.",
+    {
+        "path": {"type": "string", "description": "Path starting with documents/ or projects/."},
+        "start_seconds": {"type": "number", "minimum": 0, "description": "Start time, default 0."},
+        "end_seconds": {"type": "number", "minimum": 0, "description": "Defaults to file end."},
+    },
+    ["path"],
+)
+
 VIEW_PDF_PAGE_TOOL = _tool(
     "view_pdf_page",
     "Inspect one PDF page in documents/. Returns an image with vision or extracted text "
@@ -606,7 +619,7 @@ class DocumentFiles:
 
     def text(self, name):
         if video_mime_type(name):
-            raise ValueError("Attach the video to a message to have a compatible model inspect it.")
+            raise ValueError("Use view_video with a compatible model to inspect this video.")
         suffix = document_suffix(PurePosixPath(name))
         limit = archive_size_limit(suffix) if suffix in ARCHIVE_SUFFIXES else 2 * 1024 * 1024
         if suffix == ".pdf":
@@ -758,10 +771,13 @@ class DocumentFiles:
         return result
 
 
-def _available_file_types(root, *, images=False, pdf=False, exclude=()):
+def _available_file_types(root, *, images=False, videos=False, pdf=False, exclude=(),
+                          first_visual=False):
     wanted = {"file", "entry"}
     if images:
         wanted.add("image")
+    if videos:
+        wanted.add("video")
     if pdf:
         wanted.add("pdf")
     found = set()
@@ -782,6 +798,10 @@ def _available_file_types(root, *, images=False, pdf=False, exclude=()):
                         found.add("pdf")
                     elif images and image_mime_type(entry.name):
                         found.add("image")
+                    elif videos and video_mime_type(entry.name):
+                        found.add("video")
+                    if first_visual and ("image" in found or "video" in found):
+                        return found
                 if wanted <= found:
                     return found
     return found
@@ -810,21 +830,27 @@ class ChatFiles:
             name: DocumentFiles(self.chat_folder / name) for name in ("projects", "documents")
         }
 
-    def has_images(self):
+    def has_visual_media(self):
         return any(
-            "image" in _available_file_types(files.root, images=True, exclude=exclude)
+            _available_file_types(
+                files.root, images=True, videos=True, exclude=exclude, first_visual=True,
+            ) & {"image", "video"}
             for files, exclude in (
                 (self.roots["documents"], ()),
                 (self.roots["projects"], ("backups", ".venv")),
             )
         )
 
-    def available_tools(self, *, vision, pdf_pages, project_writes, knowledge, archive):
+    def available_tools(
+        self, *, vision, pdf_pages, project_writes, knowledge, archive, video=False,
+    ):
         documents = _available_file_types(
-            self.roots["documents"].root, images=vision, pdf=pdf_pages,
+            self.roots["documents"].root, images=vision, videos=video, pdf=pdf_pages,
         )
         project_root = self.roots["projects"].root
-        projects = _available_file_types(project_root, images=vision, exclude=("backups",))
+        projects = _available_file_types(
+            project_root, images=vision, videos=video, exclude=("backups",),
+        )
         backups = not project_root.is_symlink() and _has_backups(project_root / "backups")
         local = documents | projects
         files = "file" in local or backups
@@ -839,6 +865,8 @@ class ChatFiles:
             names.add("list_backups_for_file")
         if vision and "image" in local:
             names.add("view_image")
+        if video and "video" in local:
+            names.add("view_video")
         if pdf_pages and "pdf" in documents:
             names.add("view_pdf_page")
         if project_writes:
@@ -866,9 +894,27 @@ class ChatFiles:
             raise ValueError("Use an image path starting with documents/ or projects/.")
         root, relative = self._local_path(path)
         mime, data = self.roots[root].image(relative)
-        return (
-            (mime, data) if mime in NATIVE_IMAGE_MIMES else ("image/png", image_to_png(mime, data))
+        return image_for_model(mime, data)
+
+    def view_video(self, path, start_seconds=0, end_seconds=None):
+        if not isinstance(path, str) or not path.startswith(("documents/", "projects/")):
+            raise ValueError("Use a video path starting with documents/ or projects/.")
+        if not video_mime_type(path):
+            raise ValueError("Choose an MP4 or WebM video.")
+        root, relative = self._local_path(path)
+        sample = self.roots[root].video(
+            relative, size_limit=VIDEO_REQUEST_LIMIT, duration_limit=VIDEO_SAMPLE_DURATION,
+            start_seconds=start_seconds, end_seconds=end_seconds,
         )
+        result = {
+            "path": path,
+            "start_seconds": sample.start_seconds,
+            "end_seconds": sample.end_seconds,
+            "sample_seconds": sample.duration,
+        }
+        if sample.compact:
+            result["notice"] = "The silent sample spans the requested source interval."
+        return result, ("video/mp4", sample.data)
 
     def _local_path(self, path):
         if not isinstance(path, str):

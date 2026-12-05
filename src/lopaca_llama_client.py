@@ -24,6 +24,7 @@ from lopaca_agentic import (
     SEARCH_WEB_TOOL,
     VIEW_IMAGE_TOOL,
     VIEW_PDF_PAGE_TOOL,
+    VIEW_VIDEO_TOOL,
     ChatFiles,
     handle_tool_call,
     retry_with_dependency_setup,
@@ -31,6 +32,7 @@ from lopaca_agentic import (
 from lopaca_media import (
     VIDEO_DURATION_LIMIT,
     VIDEO_REQUEST_LIMIT,
+    VIDEO_RETRY_EDGES,
     MissingPdfRendererError,
     VideoLimitError,
     pdf_page_reference,
@@ -58,7 +60,7 @@ SAVED_MEMORY_TOOL_SOURCE = "Saved memories (view_memories)"
 _TOOL_SOURCE_NOTE = "\n\n<lopaca-tool-source-references>\n"
 _SOURCE_TOOLS = {
     "search_web", "search_files", "read_file", "review_file", "view_pdf_page", "view_image",
-    "view_memories",
+    "view_memories", "view_video",
 }
 
 
@@ -84,6 +86,9 @@ def _tool_source_pointers(name, output):
                 return None
             if page := item.get("page"):
                 return f"{path} (page {page})"
+            if name == "view_video":
+                start, end = item["start_seconds"], item["end_seconds"]
+                return f"{path} (view_video, {start:.3f}-{end:.3f}s)"
             line = item.get("line") or item.get("start_line")
             if type(line) is int:
                 end = item.get("end_line")
@@ -330,15 +335,17 @@ def _stream_packet(data):
     return chunk
 
 
-def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes=False,
+def chat_tools(*, files, memories, vision=False, video=False, pdf_pages=False, project_writes=False,
                knowledge=False, archive=False, web_search=False):
     tools = [*RUNTIME_TOOLS]
     if isinstance(files, ChatFiles):
         names = files.available_tools(
-            vision=vision, pdf_pages=pdf_pages, project_writes=project_writes,
+            vision=vision, video=video, pdf_pages=pdf_pages, project_writes=project_writes,
             knowledge=knowledge, archive=archive,
         )
-        schemas = (*FILE_TOOLS, *PROJECT_WRITE_TOOLS, VIEW_IMAGE_TOOL, VIEW_PDF_PAGE_TOOL)
+        schemas = (
+            *FILE_TOOLS, *PROJECT_WRITE_TOOLS, VIEW_IMAGE_TOOL, VIEW_PDF_PAGE_TOOL, VIEW_VIDEO_TOOL,
+        )
         tools.extend(tool for tool in schemas if tool["function"]["name"] in names)
     elif files:
         # Standalone callers without a chat folder can request the full schema set.
@@ -347,6 +354,8 @@ def chat_tools(*, files, memories, vision=False, pdf_pages=False, project_writes
             tools.extend(PROJECT_WRITE_TOOLS)
         if vision:
             tools.append(VIEW_IMAGE_TOOL)
+        if video:
+            tools.append(VIEW_VIDEO_TOOL)
         if pdf_pages:
             tools.append(VIEW_PDF_PAGE_TOOL)
     if memories:
@@ -361,7 +370,7 @@ _TOOL_TEXT_MARKERS = (
     *(
         f"<{tool['function']['name']}{suffix}>"
         for tool in chat_tools(
-            files=True, memories=True, vision=True, pdf_pages=True,
+            files=True, memories=True, vision=True, video=True, pdf_pages=True,
             project_writes=True, web_search=True,
         )
         for suffix in ("", "_result")
@@ -688,6 +697,21 @@ class LlamaClient:
 
     def _request_size(self, body):
         messages = body["messages"]
+        if any(
+            part["type"] == "video_url"
+            for message in messages for part in message.get("media_parts", ())
+        ):
+            request = self._post_request(
+                self.chat_url + "/input_tokens",
+                {**body, "messages": [_multimodal_message(message) for message in messages]},
+            )
+            # Server versions without multimodal counting retain the legacy estimate.
+            with (
+                suppress(OSError, ValueError, KeyError, HTTPException),
+                urllib.request.urlopen(request, timeout=15) as response,
+            ):
+                if isinstance(count := json.load(response)["input_tokens"], int) and count > 0:
+                    return count
         media_tokens = sum(
             8192 if part["type"] == "video_url" else 1024
             for message in messages for part in message.get("media_parts", ())
@@ -810,15 +834,26 @@ class LlamaClient:
             # Dropping the largest payloads first preserves more of the other evidence.
             tool_results = sorted(
                 (
-                    (len(content), index)
+                    (len(content) + 8192 * len(message.get("media_parts", ())), index)
                     for index, message in enumerate(messages)
                     if message["role"] == "tool"
-                    and len(content := message.get("content") or "") > len(_OMITTED_TOOL_RESULT)
+                    and (
+                        len(content := message.get("content") or "") > len(_OMITTED_TOOL_RESULT)
+                        or message.get("media_parts")
+                    )
                 ),
                 reverse=True,
             )
             for _, index in tool_results:
-                messages[index] = {**messages[index], "content": _OMITTED_TOOL_RESULT}
+                message = messages[index]
+                content = _OMITTED_TOOL_RESULT
+                if any(
+                    part["type"] == "video_url" for part in message.get("media_parts", ())
+                ):
+                    content = json.dumps({
+                        "notice": "The video result exceeded context. Try a shorter time range.",
+                    })
+                messages[index] = {**_text_message(message), "content": content}
                 size = count()
                 if size <= ceiling:
                     break
@@ -985,7 +1020,6 @@ class LlamaClient:
         context_user_content=None,
         expand_context=False,
         media_paths=(),
-        local_video_decoder=False,
         pdf_pages=False,
         pdf_ocr=False,
         knowledge_tools=False,
@@ -1026,10 +1060,13 @@ class LlamaClient:
             history = list(messages)
             files = ChatFiles(Path(documents).parent) if documents is not None else None
             vision = files is not None and self.vision_enabled
+            video_retries = iter(VIDEO_RETRY_EDGES)
+            original_media_message = media_message = None
             if files is not None and media_paths:
-                history[-1] = self._attach_media(
-                    history[-1], files, media_paths, stopped, on_notice,
-                    offer_dependency, local_video_decoder,
+                original_media_message = history[-1]
+                history[-1] = media_message = self._attach_media(
+                    original_media_message, files, media_paths, stopped, on_notice,
+                    offer_dependency,
                 )
                 if stopped():
                     return "", "", None
@@ -1057,7 +1094,8 @@ class LlamaClient:
             def available_tools():
                 memories = bool(memory_view and (can_view_memories is None or can_view_memories()))
                 return chat_tools(
-                    files=files, vision=vision, pdf_pages=pdf_pages or ocr_ready(),
+                    files=files, vision=vision, video=self.video_enabled,
+                    pdf_pages=pdf_pages or ocr_ready(),
                     memories=memories,
                     project_writes=bool(can_write_projects and can_write_projects()),
                     knowledge=knowledge_tools() if callable(knowledge_tools) else knowledge_tools,
@@ -1070,6 +1108,8 @@ class LlamaClient:
                 path = arguments["path"]
                 if name == "view_image":
                     return {"path": path}, files.view_image(path)
+                if name == "view_video":
+                    return files.view_video(**arguments)
                 number = arguments["page"]
                 if (
                     not isinstance(path, str) or not path.lower().endswith(".pdf")
@@ -1092,7 +1132,7 @@ class LlamaClient:
                 return page, None
 
             # Schema validation checks call shape. Dispatch separately enforces current access.
-            schemas = chat_tools(files=files is not None, memories=True, vision=True,
+            schemas = chat_tools(files=files is not None, memories=True, vision=True, video=True,
                                  pdf_pages=True, project_writes=True, web_search=True)
             self.last_context_used = None
             answer, reasoning = "", ""
@@ -1150,6 +1190,22 @@ class LlamaClient:
                     return answer, reasoning, None
                 if error and self._context_rejected and not stopped() and continuations < 2:
                     continuations += 1
+                    if turn == 0 and media_message is not None and any(
+                        part["type"] == "video_url" for part in media_message.get("media_parts", ())
+                    ) and (sample_edge := next(video_retries, None)) is not None:
+                        sampled = self._attach_media(
+                            original_media_message, files, media_paths, stopped, on_notice,
+                            offer_dependency, sample_edge=sample_edge,
+                        )
+                        if stopped():
+                            return answer, reasoning, None
+                        if any(
+                            part["type"] == "video_url" for part in sampled.get("media_parts", ())
+                        ):
+                            media_message.update(sampled)
+                            # Try reducing the video before dropping any chat history.
+                            self._context_retry = continuations > 1
+                            continue
                     self._context_retry = True
                     continue
                 if (
@@ -1210,16 +1266,17 @@ class LlamaClient:
                     name = call["function"]["name"]
                     if files is not None and (
                         (name == "view_image" and vision)
+                        or (name == "view_video" and self.video_enabled)
                         or (name == "view_pdf_page" and (pdf_pages or ocr_ready()))
                     ):
                         try:
                             arguments = json.loads(call["function"]["arguments"])
-                            result, image = retry_with_dependency_setup(
+                            result, media = retry_with_dependency_setup(
                                 partial(view_tool_file, name, arguments), offer_dependency,
                             )
                             output = json.dumps(result)
-                            if image:
-                                tool_message["media_parts"] = [_media_part(*image)]
+                            if media:
+                                tool_message["media_parts"] = [_media_part(*media)]
                         except (KeyError, OSError, ValueError, TypeError) as exc:
                             output = json.dumps({"error": f"Could not inspect file: {exc}"})
                     elif name == "view_memories" and memory_view is not None and (
@@ -1280,7 +1337,7 @@ class LlamaClient:
             return answer, reasoning, None
 
     def _attach_media(
-        self, message, files, paths, stopped, notice, offer_dependency, local_decoder,
+        self, message, files, paths, stopped, notice, offer_dependency, *, sample_edge=None,
     ):
         parts, skipped_videos, sampled_videos = [], [], []
         size_left, duration_left = VIDEO_REQUEST_LIMIT, VIDEO_DURATION_LIMIT
@@ -1291,11 +1348,11 @@ class LlamaClient:
                 try:
                     if not self.video_enabled:
                         raise ValueError("The connected model server does not support video input.")
-                    mime, data, duration, original_duration = retry_with_dependency_setup(
+                    sample = retry_with_dependency_setup(
                         partial(
                             files.roots["documents"].video, path.removeprefix("documents/"),
                             size_limit=size_left, duration_limit=duration_left,
-                            local_decoder=local_decoder,
+                            sample_edge=sample_edge,
                         ),
                         offer_dependency,
                     )
@@ -1306,14 +1363,14 @@ class LlamaClient:
                     notice(f"Video skipped: {exc}")
                     skipped_videos.append(path)
                 else:
-                    parts.append(_media_part(mime, data))
-                    size_left -= len(data)
-                    duration_left -= duration
-                    if original_duration is not None:
+                    parts.append(_media_part("video/mp4", sample.data))
+                    size_left -= len(sample.data)
+                    duration_left -= sample.duration
+                    if sample.compact:
                         notice("Video sampled for the model.")
                         sampled_videos.append(
-                            f"{json.dumps(path, ensure_ascii=False)}: {original_duration:.1f}s "
-                            f"original shown as {duration:.1f}s without audio"
+                            f"{json.dumps(path, ensure_ascii=False)}: {sample.end_seconds:.1f}s "
+                            f"original shown as {sample.duration:.1f}s without audio"
                         )
             elif self.vision_enabled:
                 try:
@@ -1568,6 +1625,11 @@ class LlamaClient:
                     error = f"{exc}: {detail['message']}"
                 if detail.get("type") == "exceed_context_size_error":
                     capacity = detail.get("n_ctx")
+                    if capture:
+                        capture.write(
+                            "context_rejected", capacity=capacity,
+                            prompt_tokens=detail.get("n_prompt_tokens"),
+                        )
                     if isinstance(capacity, int) and capacity > 0:
                         self.context_capacity = capacity
                     # Only replay a rejected request if it produced no partial reply.

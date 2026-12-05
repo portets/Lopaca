@@ -2434,7 +2434,7 @@ class ChatController:
                 chat_id = chat["id"]
                 if (
                     self.store.load_settings(chat_id).get("vision_needed") is not True
-                    and ChatFiles(self.store.folder(chat_id)).has_images()
+                    and ChatFiles(self.store.folder(chat_id)).has_visual_media()
                 ):
                     self.view.dispatch(self._preload_chat_vision, chat_id)
             with suppress(OSError):
@@ -2660,6 +2660,7 @@ class ChatController:
                 chat_tools(
                     files=ChatFiles(self.store.folder(chat_id)),
                     memories=memories, vision=self.client.vision_enabled,
+                    video=self.client.video_enabled,
                     pdf_pages=self._pdf_vision_available() or pdf_ocr_available(),
                     project_writes=project_writes, knowledge=self._knowledge_tools_available(),
                     archive=bool(settings.get("context_start")),
@@ -3230,11 +3231,6 @@ class ChatController:
                     message.get("tool_sources"), memories=settings["global_memories"] is True,
                     rag_sources=message.get("rag_sources"),
                 )
-            else:
-                if self.client.vision_enabled and (images := message.get("images")):
-                    content += image_attachment_note(images)
-                if videos := message.get("videos"):
-                    content += video_attachment_note(videos)
             item = {"role": message["role"], "content": content}
             if settings["preserve_reasoning"] is True and message.get("reasoning_content"):
                 item["reasoning_content"] = message["reasoning_content"]
@@ -3549,6 +3545,12 @@ class ChatController:
             ),
         )
         context_user_content = messages[-1]["content"]
+        images = [path for path in media if not video_mime_type(path)]
+        videos = [path for path in media if video_mime_type(path)]
+        if images and self.client.vision_enabled:
+            messages[-1]["content"] += image_attachment_note(images)
+        if videos:
+            messages[-1]["content"] += video_attachment_note(videos)
         if not query:
             messages[-1]["content"] += (
                 "\n\n[Application context: The user sent attachments without a question. "
@@ -3637,7 +3639,6 @@ class ChatController:
             context_user_content=context_user_content,
             expand_context=self._generation_expanding,
             media_paths=media,
-            local_video_decoder=self.model_server.running_config is not None,
             pdf_pages=self._pdf_vision_available(),
             pdf_ocr=pdf_ocr_available,
             knowledge_tools=self._knowledge_tools_available,
