@@ -28,7 +28,9 @@ class SystemDependency(Enum):
     DOTNET = ".NET SDK"
     MAVEN = "Maven and JDK"
     JAVA = "Java JDK"
+    GRADLE = "Gradle and JDK"
     SWIFT = "Swift tools"
+    DART = "Dart SDK"
     RUBY = "Ruby tools"
     C_CPP_PROJECT = "C/C++ development tools"
 
@@ -105,6 +107,7 @@ _APT_CACHE = "/usr/bin/apt-cache"
 _DPKG_QUERY = "/usr/bin/dpkg-query"
 _DNF = "/usr/bin/dnf5"
 _RPM = "/usr/bin/rpm"
+_PACMAN = "/usr/bin/pacman"
 
 
 class _SystemProfile(NamedTuple):
@@ -166,6 +169,42 @@ _FEDORA_RELEASE_PACKAGES = {
         ),
     },
 }
+
+_ARCH_BUILD_TOOLS = ("gcc", "make")
+_ARCH_JDK = "jdk21-openjdk"
+_ARCH_PACKAGES = {
+    SystemDependency.DESKTOP_RUNTIME: ("python-gobject", "gtk4", "libadwaita"),
+    SystemDependency.TESSERACT: ("tesseract", "tesseract-data-eng"),
+    # Arch's Python package includes the headers, venv and the bundled pip wheel.
+    SystemDependency.PYTHON_VENV: ("python",),
+    SystemDependency.PYTHON_BUILD_TOOLS: _ARCH_BUILD_TOOLS,
+    SystemDependency.PYTHON_PROJECT: ("python", *_ARCH_BUILD_TOOLS),
+    SystemDependency.JAVASCRIPT: ("nodejs", "npm", *_ARCH_BUILD_TOOLS, "python"),
+    SystemDependency.RUST_DISTRO_TOOLS: ("rust", *_ARCH_BUILD_TOOLS, "pkgconf"),
+    SystemDependency.RUSTUP_FIRST_INSTALL: ("rustup", *_ARCH_BUILD_TOOLS, "pkgconf"),
+    SystemDependency.RUSTUP_EXISTING: (*_ARCH_BUILD_TOOLS, "pkgconf"),
+    SystemDependency.GO: ("go", *_ARCH_BUILD_TOOLS, "git"),
+    SystemDependency.PHP: ("php", "composer", "unzip"),
+    SystemDependency.DOTNET: ("dotnet-sdk-10.0",),
+    SystemDependency.MAVEN: ("maven", _ARCH_JDK),
+    SystemDependency.JAVA: (_ARCH_JDK,),
+    SystemDependency.GRADLE: ("gradle", _ARCH_JDK),
+    SystemDependency.DART: ("dart",),
+    SystemDependency.RUBY: ("ruby", "ruby-bundler", *_ARCH_BUILD_TOOLS, "pkgconf"),
+    SystemDependency.C_CPP_PROJECT: (*_ARCH_BUILD_TOOLS, "cmake", "ninja", "pkgconf", "git"),
+}
+_ARCH_PROJECT_DEPENDENCIES = _PROJECT_SYSTEM_DEPENDENCIES | {
+    "gradle": SystemDependency.GRADLE,
+    "dart": SystemDependency.DART,
+}
+_ARCH_FAMILY_IDS = {
+    "arch", "archarm", "archlinux", "archlinuxarm", "artix", "cachyos", "endeavouros",
+    "garuda", "manjaro", "manjaro-arm", "manjaroarm",
+}
+_ARCH_IMAGE_IDS = {"blendos", "steamos"}
+_PACMAN_UPDATE_REQUIRED = (
+    "Update your system with sudo pacman -Syu, then try installing the dependencies again."
+)
 
 
 def _release_profile(profiles, version):
@@ -314,10 +353,28 @@ def _system_profile():
         release = platform.freedesktop_os_release()
     except OSError:
         return None
-    if release.get("ID") == "fedora" or "fedora" in release.get("ID_LIKE", "").split():
+    distro = release.get("ID")
+    families = frozenset(release.get("ID_LIKE", "").split())
+    if distro in _ARCH_FAMILY_IDS or distro in _ARCH_IMAGE_IDS or families & _ARCH_FAMILY_IDS:
+        return _arch_profile(distro)
+    if distro == "fedora" or "fedora" in families:
         return _fedora_profile(release)
     return _apt_profile(release)
-    return None
+
+
+def _arch_profile(distro):
+    if (
+        distro in _ARCH_IMAGE_IDS
+        or Path("/run/ostree-booted").exists()
+        or not os.access(_PACMAN, os.X_OK)
+    ):
+        return None
+    try:
+        if os.statvfs("/usr").f_flag & os.ST_RDONLY:
+            return None
+    except OSError:
+        return None
+    return _SystemProfile("pacman", _ARCH_PACKAGES, _ARCH_PROJECT_DEPENDENCIES, "uv", "python")
 
 
 def system_dependencies_supported():
@@ -362,17 +419,21 @@ def system_dependency_available(dependency):
 
 
 def _packages_available(profile, packages):
-    if profile.manager == "dnf":
-        if not packages:
-            return False
-        try:
-            missing = _missing_packages(profile, packages)
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return not missing or set(missing).issubset(_dnf_query(
-            "--quiet", "repoquery", "--available", "--queryformat", "%{name}\\n", *missing,
-        ).splitlines())
-    return _apt_packages_available(packages)
+    if profile.manager == "apt":
+        return _apt_packages_available(packages)
+    if not packages:
+        return False
+    try:
+        missing = _missing_packages(profile, packages)
+        if not missing:
+            return True
+        if profile.manager == "pacman":
+            return _pacman_query("-Si", "--", *missing).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return set(missing).issubset(_dnf_query(
+        "--quiet", "repoquery", "--available", "--queryformat", "%{name}\\n", *missing,
+    ).splitlines())
 
 
 def rust_executable(name):
@@ -423,10 +484,12 @@ def install_system_dependencies(
             packages += (bootstrap_package,)
     missing = _missing_packages(profile, packages)
     if not stopped() and missing:
-        command = (
-            (_DNF, "--assumeyes", "install", "--", *missing)
-            if profile.manager == "dnf" else _apt_install_command(missing)
-        )
+        if profile.manager == "pacman":
+            command = _pacman_install_command(missing)
+        elif profile.manager == "dnf":
+            command = (_DNF, "--assumeyes", "install", "--", *missing)
+        else:
+            command = _apt_install_command(missing)
         _install_packages(command, allow_terminal)
 
 
@@ -435,12 +498,38 @@ def _missing_packages(profile, packages):
         return _missing_apt_packages(packages)
     if not packages:
         return []
-    installed = subprocess.run(
-        [_RPM, "-q", "--qf", "%{NAME}\\n", "--", *packages],
-        capture_output=True, text=True, errors="replace", timeout=5,
+    installed = (
+        _pacman_query("-Qq", "--", *packages) if profile.manager == "pacman"
+        else subprocess.run(
+            [_RPM, "-q", "--qf", "%{NAME}\\n", "--", *packages],
+            capture_output=True, text=True, errors="replace", timeout=5,
+        )
     )
     names = set(installed.stdout.splitlines())
     return [name for name in packages if name not in names]
+
+
+def _pacman_query(*args):
+    return subprocess.run(
+        [_PACMAN, *args], capture_output=True, text=True, errors="replace",
+        env={**os.environ, "LC_ALL": "C"}, timeout=10,
+    )
+
+
+def _pacman_install_command(packages):
+    # Use the current sync databases. A refresh or an upgrade belongs in a separate user action.
+    available = _pacman_query("-Si", "--", *packages)
+    if available.returncode:
+        detail = available.stderr.strip() or ", ".join(packages)
+        raise RuntimeError(
+            "Required packages were not found in the configured pacman databases.\n\n"
+            f"{detail}\n\n{_PACMAN_UPDATE_REQUIRED}"
+        )
+    if _pacman_query("-Quq").stdout.strip():
+        raise RuntimeError(
+            f"The pacman databases show pending system upgrades.\n\n{_PACMAN_UPDATE_REQUIRED}"
+        )
+    return (_PACMAN, "-S", "--needed", "--noconfirm", "--", *packages)
 
 
 def _missing_apt_packages(packages):
@@ -504,6 +593,8 @@ def _install_packages(command, allow_terminal):
         if not graphical or result.returncode != 127:
             break
     output = (result.stdout or "").strip()
+    if command[0] == _PACMAN and (not output or "failed retrieving file" in output):
+        output = (output + "\n\n" if output else "") + _PACMAN_UPDATE_REQUIRED
     raise RuntimeError(output[-3000:] or "System package installation failed.")
 
 

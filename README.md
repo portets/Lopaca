@@ -3,10 +3,8 @@ Lopaca is a llama-server GUI frontend written in python using standard libraries
 
 # Requirements
 Should run out of the box on any recent(2025+) Gnome-based distro, no extra packages needed.\
-Python 3.13+ is required. For any recent Debian-based distros WITHOUT gnome you should only need to run:
-```
-sudo apt update && sudo apt install python3-gi gir1.2-adw-1
-```
+Python 3.13+ is required. For any recent Debian, Fedora, and Arch-based distros without gnome, Lopaca will offer to install dependencies.
+
 # Usage
 To run:
 ```
@@ -16,7 +14,7 @@ To install:
 ```
 ./install.sh
 ```
-Or right click and run as program. May need to check Properties/Executable as Program first.\
+Or right click and run as program.\
 
 Installs to ~/.local/share/lopaca/app/ with a shortcut menu entry at ~/.local/share/applications/app.lopaca.Lopaca.desktop.\
 
@@ -24,7 +22,7 @@ Then just run it using your menu shortcut.\
 To uninstall, run `./uninstall.sh`. You can keep your chats and settings or delete all Lopaca data.
 
 # Local documents
-Choose **Add Documents** from a chat’s menu and drag files or folders into the drop box. The folder button beside **Send** opens the same box and tells the model about the documents for your next message in that chat. Lopaca copies supported documents into that chat's `documents/` folder. You can also place files there directly. Before each prompt, a background worker checks for new, changed, and deleted files and updates `documents.sqlite` incrementally.
+Choose **Add Documents** from a chat’s menu and drag files or folders into the drop box. The attachment button beside **Send** opens the same box and tells the model about the documents for your next message in that chat. Lopaca copies supported documents into that chat's `documents/` folder. You can also place files there directly. Before each prompt, a background worker checks for new, changed, and deleted files and updates `documents.sqlite` incrementally.
 
 Retrieval uses SQLite FTS5/BM25, phrase and identifier matching, and filename/section searches combined with Reciprocal Rank Fusion (RRF). With an embedding model loaded(automatic default) vectorization is additionally used with RRF. Relevant excerpts are injected into the current request as document reference data.
 
