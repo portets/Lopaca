@@ -6,24 +6,40 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
 from urllib.parse import unquote, urlsplit
+from weakref import ref
 
 import gi
 
-from lopaca_images import decode_image, fit_image_size, image_mime_type, web_image_filename
-from lopaca_web import fetch_web_image, is_web_image_url
+from lopaca_media import (
+    VideoLimitError,
+    check_video_resolution,
+    decode_image,
+    fit_image_size,
+    image_mime_type,
+    playback_metadata,
+    video_mime_type,
+    video_thumbnail,
+    web_image_filename,
+)
+from lopaca_web import fetch_web_image, fetch_web_video, is_web_image_url
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Graphene, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gtk, Pango  # noqa: E402
 
 _image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-image")
 _web_image_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-image")
-_REPLY_IMAGE_SIZE = (256, 512)
+_video_loader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-video")
+_REPLY_IMAGE_SIZE = (320, 480)
 _EXPANDED_IMAGE_SIZE = (1024, 1024)
 _SMALL_IMAGE_EDGE = 64
+_REPLY_LANDSCAPE_VIDEO_SIZE = (320, 240)
+_REPLY_PORTRAIT_VIDEO_SIZE = (420, 320)
+_EXPANDED_VIDEO_SIZE = (1024, 768)
+_VIDEO_POSTER_EDGE = 512
 
 CODE_BLOCK_PATTERN = re.compile(
     r"^ {0,3}(`{3,}|~{3,})([^\n]*)\n(.*?)^ {0,3}\1[ \t]*(?=\n|$)",
@@ -31,31 +47,51 @@ CODE_BLOCK_PATTERN = re.compile(
 )
 
 
-_IMAGE_SPAN = re.compile(
+_MEDIA_DESTINATION = r"<[^<>\n]+>|(?:[^\s()<>]|\([^\s()<>]*\))+"
+_MEDIA_CAPTION = r"(?:\\.|[^\[\]\\\n]|\[(?:\\.|[^\[\]\\\n])*\])*"
+_MEDIA_SPAN = re.compile(
     r"\\[^\n]|(?P<ticks>`+)[^\n]+?(?P=ticks)"
-    r"|!\[(?P<alt>(?:\\.|[^\]\\\n])*)\]\([ \t]*"
-    r"(?P<source><[^<>\n]+>|(?:[^\s()<>]|\([^\s()<>]*\))+)"
+    rf"|(?P<link_open>\[)?!\[(?P<alt>{_MEDIA_CAPTION})\]\([ \t]*"
+    rf"(?P<source>{_MEDIA_DESTINATION})"
     r'(?:[ \t]+"[^"\n]*")?[ \t]*\)'
-    r"|(?P<unfinished>!\[(?:\\.|[^\]\\\n])*(?:\](?:\([^\n]*)?)?)\Z"
+    rf'(?(link_open)\]\([ \t]*(?P<link>{_MEDIA_DESTINATION})(?:[ \t]+"[^"\n]*")?[ \t]*\))'
+    rf"|(?P<unfinished>\[?!\[{_MEDIA_CAPTION}(?:\](?:\([^\n]*)?)?)\Z"
 )
 
 
-def image_spans(text, *, streaming=False):
-    """Recognize Markdown images from the chat's documents folder or the web."""
+def _media_source(token):
+    source = html.unescape(token.removeprefix("<").removesuffix(">"))
+    return source if is_web_image_url(source) else unquote(source)
+
+
+def _video_source(source):
+    if source.startswith("documents/"):
+        return bool(video_mime_type(source))
+    if is_web_image_url(source):
+        with suppress(ValueError):
+            return bool(video_mime_type(unquote(urlsplit(source).path)))
+    return False
+
+
+def media_spans(text, *, streaming=False):
+    """Recognize local and web media, including thumbnails wrapped in links."""
     if "![" not in text:
         return
-    for match in _IMAGE_SPAN.finditer(text):
+    for match in _MEDIA_SPAN.finditer(text):
         if streaming and match["unfinished"]:
             yield match.start(), match.end(), None
         if match["source"] is None:
             continue
-        source = html.unescape(match["source"].removeprefix("<").removesuffix(">"))
-        from_web = is_web_image_url(source)
-        if not from_web:
-            source = unquote(source)
-        if from_web or (source.startswith("documents/") and image_mime_type(source)):
-            alt = html.unescape(re.sub(r"\\([\\\[\]])", r"\1", match["alt"]))
-            yield match.start(), match.end(), (source, alt)
+        source = _media_source(match["source"])
+        link = _media_source(match["link"]) if match["link"] else ""
+        alt = html.unescape(re.sub(r"\\([\\\[\]])", r"\1", match["alt"]))
+        if _video_source(link or source):
+            yield match.start(), match.end(), ("video", (link or source, alt))
+        elif is_web_image_url(source) or (
+            source.startswith("documents/") and image_mime_type(source)
+        ):
+            value = (source, alt, link) if is_web_image_url(link) else (source, alt)
+            yield match.start(), match.end(), ("image", value)
 
 
 def _decode_picture(read_image, bounds, *, upscale=False, animate_gif=False):
@@ -74,6 +110,10 @@ def _show_picture_when_mapped(widget, request, loaded, failed):
         else:
             loaded(pixbuf)
 
+    _request_when_mapped(widget, request, display)
+
+
+def _request_when_mapped(widget, request, display):
     def start():
         result = request()
         if result.done():
@@ -101,13 +141,14 @@ def load_picture(widget, read_image, bounds, loaded, failed):
     )
 
 
-class ReplyImages:
-    """Share image loads across all renders of one reply."""
+class ReplyMedia:
+    """Share image loads across renders and load videos on demand."""
 
     def __init__(self, documents, save_web_image=None, *, saves=None):
         self.documents = documents
         self.save_web_image = save_web_image
         self.requests = {}
+        self.has_video = False
         self.saves = saves if saves is not None else {}
 
     def save(self, source):
@@ -140,6 +181,29 @@ class ReplyImages:
             )
         return self.requests[source]
 
+    def request_video(self, source):
+        if is_web_image_url(source):
+            read = partial(fetch_web_video, source)
+            name = unquote(urlsplit(source).path)
+        else:
+            name = source.removeprefix("documents/")
+            read = partial(self.documents.playback_video, name)
+
+        def load():
+            file = read()
+            try:
+                metadata = playback_metadata(file, name)
+                file.seek(0)
+                poster = None
+                with suppress(ValueError, OSError, GLib.Error):
+                    poster = decode_image(*video_thumbnail(file, name, _VIDEO_POSTER_EDGE))
+                return file, metadata, poster
+            except BaseException:
+                file.close()
+                raise
+
+        return _video_loader.submit(load)
+
 
 class _ImageLayout(Gtk.BoxLayout):
     def do_measure(self, widget, orientation, for_size):
@@ -164,7 +228,8 @@ class MarkdownImage(Gtk.Overlay):
         self.set_image(images, value)
 
     def set_image(self, images, value):
-        source, alt = value
+        source, alt, *links = value
+        link = links[0] if links else ""
         from_web = is_web_image_url(source)
         description = alt or ("Web image" if from_web else source.rsplit("/", 1)[-1])
         status = Gtk.Label(label=f"Loading image: {description}", ellipsize=Pango.EllipsizeMode.END)
@@ -177,6 +242,13 @@ class MarkdownImage(Gtk.Overlay):
         if handler := getattr(self, "_zoom_handler", None):
             self.zoom.disconnect(handler)
             self._zoom_handler = None
+        if link:
+            self.zoom.set_sensitive(True)
+            self.zoom.set_can_focus(True)
+            self.zoom.set_tooltip_text(link)
+            self._zoom_handler = self.zoom.connect(
+                "clicked", lambda button: Gtk.show_uri(button.get_root(), link, Gdk.CURRENT_TIME)
+            )
 
         def loaded(image):
             if self.zoom.get_child() is not status:
@@ -220,10 +292,10 @@ class MarkdownImage(Gtk.Overlay):
 
             self.zoom.set_child(picture)
             self.zoom.set_sensitive(True)
-            self.zoom.set_can_focus(can_zoom)
+            self.zoom.set_can_focus(bool(link) or can_zoom)
             if from_web and images.save_web_image is not None:
                 self._add_save_button(images, source)
-            if not can_zoom:
+            if link or not can_zoom:
                 return
 
             def zoom(_button):
@@ -237,7 +309,8 @@ class MarkdownImage(Gtk.Overlay):
 
         def failed():
             if self.zoom.get_child() is status:
-                status.set_text(f"Image unavailable: {description}")
+                fallback = "Open link" if link else "Image unavailable"
+                status.set_text(f"{fallback}: {description}")
 
         _show_picture_when_mapped(self.zoom, lambda: images.request(source), loaded, failed)
 
@@ -306,6 +379,298 @@ class MarkdownImage(Gtk.Overlay):
         ):
             button.hide()
             pending.add_done_callback(ready)
+
+
+def _video_clock(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+
+
+def _video_controls(stream, duration, has_audio, play, zoom, seek_to):
+    bar = Gtk.Box(
+        spacing=4, valign=Gtk.Align.END, css_classes=["osd", "markdown-video-controls"],
+    )
+    adjustment = Gtk.Adjustment(upper=1, step_increment=5, page_increment=10)
+    position = Gtk.Scale(adjustment=adjustment, draw_value=False, hexpand=True)
+    position.update_property([Gtk.AccessibleProperty.LABEL], ["Video position"])
+    time = Gtk.Label()
+    volume = Gtk.VolumeButton()
+    volume.add_css_class("flat")
+    volume_binding = stream.bind_property(
+        "volume", volume, "value",
+        GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+    )
+    for child in (play, position, time, volume, zoom):
+        bar.append(child)
+
+    def seek(_scale, _scroll, seconds):
+        seek_to(round(seconds * 1_000_000))
+        return True
+
+    def refresh(current, _property):
+        elapsed = current.get_timestamp() / 1_000_000
+        total = max(duration, current.get_duration() / 1_000_000, elapsed)
+        adjustment.set_upper(total or 1)
+        if not current.is_seeking():
+            adjustment.set_value(elapsed)
+        active = current.get_input_stream() is not None
+        position.set_sensitive(total > 0 and (not active or current.is_seekable()))
+        time.set_text(f"{_video_clock(elapsed)} / {_video_clock(total)}")
+        volume.set_sensitive(current.has_audio() if current.is_prepared() else has_audio)
+
+    seek_handler = position.connect("change-value", seek)
+    handlers = [
+        stream.connect(f"notify::{name}", refresh)
+        for name in ("duration", "timestamp", "seekable", "seeking", "has-audio")
+    ]
+    refresh(stream, None)
+
+    def disconnect():
+        position.disconnect(seek_handler)
+        for handler in handlers:
+            stream.disconnect(handler)
+        volume_binding.unbind()
+
+    return bar, disconnect
+
+
+class _VideoLayout(Gtk.BinLayout):
+    def do_get_request_mode(self, widget):
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget, orientation, for_size):
+        horizontal = orientation == Gtk.Orientation.HORIZONTAL
+        if isinstance(widget.get_child(), Gtk.Overlay):
+            width, height = _EXPANDED_VIDEO_SIZE if widget.expanded else widget.reply_size
+            if horizontal:
+                return 0, width, -1, -1
+            if for_size < 0:
+                return 0, height, -1, -1
+            if 0 < for_size < width:
+                height = max(1, round(height * for_size / width))
+            return height, height, -1, -1
+        minimum, natural, baseline, natural_baseline = Gtk.BinLayout.do_measure(
+            self, widget, orientation, for_size
+        )
+        if horizontal:
+            return minimum, natural, -1, -1
+        return minimum, natural, baseline, natural_baseline
+
+
+class MarkdownVideo(Gtk.Frame):
+    """Display a zoomable video preview with separate playback controls."""
+
+    _video_stream = None
+
+    def __init__(self, media, value, alignment):
+        super().__init__(
+            halign=alignment, css_classes=["markdown-video"], overflow=Gtk.Overflow.HIDDEN,
+        )
+        self.set_layout_manager(_VideoLayout())
+        self.set_video(media, value)
+
+    def set_video(self, media, value):
+        if (stream := self._stream()) is not None:
+            stream.pause()
+        self._video_stream = None
+        media.has_video = True
+        self.expanded = False
+        self.reply_size = _REPLY_LANDSCAPE_VIDEO_SIZE
+        source, alt = value
+        description = alt or "Video"
+        overlay = Gtk.Overlay()
+        body = Gtk.Button(
+            has_frame=False, css_classes=["markdown-video-body"],
+            sensitive=False, tooltip_text=description,
+        )
+        overlay.set_child(body)
+        self.set_child(overlay)
+        widget = ref(self)
+
+        def loaded(future):
+            if self.get_child() is not overlay:
+                if not future.cancelled() and future.exception() is None:
+                    future.result()[0].close()
+                return
+            try:
+                file, (duration, has_audio, width, height), pixbuf = future.result()
+            except (GLib.Error, OSError, ValueError) as exc:
+                self._show_error(description, exc)
+                return
+            stream = self._video_stream = Gtk.MediaFile.new()
+            poster = Gdk.Texture.new_for_pixbuf(pixbuf) if pixbuf is not None else None
+            if poster is not None:
+                width, height = poster.get_width(), poster.get_height()
+            picture = Gtk.Picture(
+                paintable=poster, content_fit=Gtk.ContentFit.CONTAIN, alternative_text=description,
+            )
+            surface = None
+            pending_seek = None
+            resume_at = 0
+
+            def open_decoder():
+                if stream.get_input_stream() is None:
+                    try:
+                        source = Gio.File.new_for_path(f"/proc/self/fd/{file.fileno()}")
+                        stream.set_input_stream(source.read())
+                    except (GLib.Error, OSError) as exc:
+                        self._show_error(description, exc)
+                        return False
+                    if self._stream() != stream:
+                        return False
+                    picture.set_paintable(stream)
+                return True
+
+            def seek_to(timestamp):
+                nonlocal pending_seek
+                pending_seek = timestamp
+                if open_decoder() and stream.is_prepared():
+                    prepared(stream, None)
+
+            def prepared(current, _property):
+                nonlocal pending_seek
+                if current.is_prepared() and current.is_seekable() and pending_seek is not None:
+                    timestamp, pending_seek = pending_seek, None
+                    current.seek(timestamp)
+
+            def toggle_playback(_button):
+                nonlocal pending_seek
+                if stream.get_playing():
+                    stream.pause()
+                    return
+                if stream.get_input_stream() is None:
+                    pending_seek = resume_at or None
+                    if not open_decoder():
+                        return
+                    if pending_seek is not None and stream.is_prepared():
+                        prepared(stream, None)
+                if stream.get_ended():
+                    stream.seek(0)
+                stream.play()
+
+            def release(_picture):
+                nonlocal resume_at, pending_seek
+                if stream.get_input_stream() is not None:
+                    resume_at = 0 if stream.get_ended() else stream.get_timestamp()
+                    pending_seek = None
+                    stream.pause()
+                    picture.set_paintable(poster)
+                    stream.clear()
+
+            def realize(player):
+                nonlocal surface
+                native = player.get_native()
+                if native is not None and (surface := native.get_surface()) is not None:
+                    stream.realize(surface)
+
+            def unrealize(_player):
+                nonlocal surface
+                if surface is not None:
+                    stream.unrealize(surface)
+                    surface = None
+                # GTK signal callbacks hold Python references to the controls and
+                # stream. Disconnect them when this player leaves the widget tree.
+                release(picture)
+                disconnect_controls()
+                for owner, handler in handlers:
+                    owner.disconnect(handler)
+                handlers.clear()
+                file.close()
+                if (view := widget()) is not None and view._stream() == stream:
+                    view._video_stream = None
+
+                    def remap(view):
+                        view.disconnect(remap_handler)
+                        if view.get_child() is overlay:
+                            view.set_video(media, value)
+
+                    remap_handler = view.connect("map", remap)
+
+            play_button = Gtk.Button(has_frame=False)
+            zoom = Gtk.Button(
+                icon_name="view-fullscreen-symbolic", tooltip_text="Click to enlarge",
+                has_frame=False,
+            )
+            bar, disconnect_controls = _video_controls(
+                stream, duration, has_audio, play_button, zoom, seek_to,
+            )
+
+            def toggle_zoom(button):
+                self.expanded = not self.expanded
+                button.set_tooltip_text("Click to shrink" if self.expanded else "Click to enlarge")
+                button.set_icon_name(
+                    "view-restore-symbolic" if self.expanded else "view-fullscreen-symbolic"
+                )
+                self.queue_resize()
+
+            def fit_preview(view, width, height):
+                if width <= 0 or height <= 0:
+                    return
+                size = (
+                    _REPLY_PORTRAIT_VIDEO_SIZE if height > width else _REPLY_LANDSCAPE_VIDEO_SIZE
+                )
+                if view.reply_size != size:
+                    view.reply_size = size
+                    if not view.expanded:
+                        view.queue_resize()
+
+            def resize(current):
+                view = widget()
+                if view is None or view._stream() != current:
+                    return
+                width, height = current.get_intrinsic_width(), current.get_intrinsic_height()
+                try:
+                    check_video_resolution(width, height)
+                except VideoLimitError as exc:
+                    view._show_error(description, exc)
+                    return
+                fit_preview(view, width, height)
+
+            def changed(current, _property):
+                view = widget()
+                if view is None or view._stream() != current:
+                    return
+                if error := current.get_error():
+                    view._show_error(description, error)
+                else:
+                    action = "Pause" if current.get_playing() else "Play"
+                    tooltip = f"{action} video: {description}"
+                    body.set_tooltip_text(tooltip)
+                    play_button.set_tooltip_text(tooltip)
+                    play_button.set_icon_name(
+                        "media-playback-pause-symbolic" if current.get_playing()
+                        else "media-playback-start-symbolic"
+                    )
+
+            overlay.add_overlay(bar)
+            handlers = [
+                (picture, picture.connect("realize", realize)),
+                (picture, picture.connect("unrealize", unrealize)),
+                (picture, picture.connect("unmap", release)),
+                (body, body.connect("clicked", toggle_playback)),
+                (play_button, play_button.connect("clicked", toggle_playback)),
+                (zoom, zoom.connect("clicked", toggle_zoom)),
+                (stream, stream.connect("invalidate-size", resize)),
+                (stream, stream.connect("notify::prepared", prepared)),
+                (stream, stream.connect("notify::playing", changed)),
+                (stream, stream.connect("notify::error", changed)),
+            ]
+            body.set_child(picture)
+            fit_preview(self, width, height)
+            changed(stream, None)
+            body.set_sensitive(True)
+
+        _request_when_mapped(self, partial(media.request_video, source), loaded)
+
+    def _stream(self):
+        return self._video_stream
+
+    def _show_error(self, description, error):
+        self._video_stream = None
+        self.set_child(Gtk.Label(
+            label=f"Video unavailable: {description}\n{error}", wrap=True, xalign=0,
+        ))
 
 
 _INLINE = re.compile(
@@ -947,7 +1312,7 @@ class MarkdownTable(HorizontalScrollFrame):
                 if row_index < len(previous_rows) and previous_rows[row_index][column] == value:
                     continue
                 cell = self.cells[row_index][column]
-                has_image = self.images is not None and any(image_spans(value))
+                has_image = self.images is not None and any(media_spans(value))
                 if cell is None or has_image != isinstance(cell, MarkdownText):
                     if cell is not None:
                         self.grid.remove(cell)
@@ -1028,21 +1393,21 @@ def _stream_text_blocks(blocks, wrap_boundary):
                 yield "paragraph-start" if i and not start else "fragment", fragment
 
 
-def _with_images(blocks, *, streaming=False):
+def _with_media(blocks, *, streaming=False):
     for kind, value in blocks:
         if kind not in ("prose", "item"):
             yield kind, value
             continue
         text = value if kind == "prose" else value[2]
         start = 0
-        for left, right, image in image_spans(text, streaming=streaming):
+        for left, right, media in media_spans(text, streaming=streaming):
             lead = text[start:left].strip("\n")
             if kind == "item" and not start:
                 yield kind, (*value[:2], lead)
             elif lead.strip():
                 yield "prose", lead
-            if image is not None:
-                yield "image", image
+            if media is not None:
+                yield media
             start = right
         if not start:
             yield kind, value
@@ -1195,7 +1560,7 @@ class MarkdownText(Gtk.Box):
         ]
         blocks.extend(notes)
         if self.images is not None and "![" in text:
-            blocks = list(_with_images(blocks, streaming=self.streaming))
+            blocks = list(_with_media(blocks, streaming=self.streaming))
         grouped = []
         fragmented = self.streaming or len(text) > 8192
         if fragmented:
@@ -1299,6 +1664,10 @@ def render_markdown_block(
         if widget is None:
             return MarkdownImage(images, value, image_alignment)
         widget.set_image(images, value)
+    elif kind == "video":
+        if widget is None:
+            return MarkdownVideo(images, value, image_alignment)
+        widget.set_video(images, value)
     elif kind == "rule":
         return (
             widget if widget is not None else Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)

@@ -28,7 +28,14 @@ from lopaca_agentic import (
     handle_tool_call,
     retry_with_dependency_setup,
 )
-from lopaca_images import MissingPdfRendererError, pdf_page_reference
+from lopaca_media import (
+    VIDEO_DURATION_LIMIT,
+    VIDEO_REQUEST_LIMIT,
+    MissingPdfRendererError,
+    VideoLimitError,
+    pdf_page_reference,
+    video_mime_type,
+)
 from lopaca_memory import VIEW_MEMORIES_TOOL, _fence_after, excessive_hidden_reply, memory_review
 from lopaca_rag import (
     DOCUMENT_QUESTIONS_INSTRUCTION,
@@ -362,23 +369,24 @@ _TOOL_TEXT_MARKERS = (
 )
 
 
-def _image_part(mime, data):
+def _media_part(mime, data):
     url = f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
-    return {"type": "image_url", "image_url": {"url": url}}
+    kind = "video_url" if mime.startswith("video/") else "image_url"
+    return {"type": kind, kind: {"url": url}}
 
 
 def _text_message(message):
-    if "image_parts" not in message:
+    if "media_parts" not in message:
         return message
-    return {key: value for key, value in message.items() if key != "image_parts"}
+    return {key: value for key, value in message.items() if key != "media_parts"}
 
 
 def _multimodal_message(message):
-    if not (images := message.get("image_parts")):
+    if not (media := message.get("media_parts")):
         return message
     return {
         **_text_message(message),
-        "content": [{"type": "text", "text": message["content"]}, *images],
+        "content": [{"type": "text", "text": message["content"]}, *media],
     }
 
 
@@ -463,6 +471,7 @@ class LlamaClient:
         self.active_response = None
         self.context_capacity = None
         self.vision_enabled = False
+        self.video_enabled = False
         self.use_server_sampling = False
         self.no_thinking_sampling = None
         self.last_context_used = None
@@ -476,6 +485,10 @@ class LlamaClient:
         self.settings = settings
         self.chat_url = settings.server_url.rstrip("/") + "/chat/completions"
         self.base_url = settings.server_url.rstrip("/").removesuffix("/v1")
+
+    def set_modalities(self, modalities):
+        self.vision_enabled = modalities.get("vision") is True
+        self.video_enabled = modalities.get("video") is True
 
     def cancel(self):
         response = self.active_response
@@ -675,10 +688,13 @@ class LlamaClient:
 
     def _request_size(self, body):
         messages = body["messages"]
-        images = sum(len(message.get("image_parts", ())) for message in messages)
+        media_tokens = sum(
+            8192 if part["type"] == "video_url" else 1024
+            for message in messages for part in message.get("media_parts", ())
+        )
         text_body = {**body, "messages": [_text_message(message) for message in messages]}
-        # The text tokenizer cannot measure image tokens.
-        return self._token_count(self._context_prompt(text_body)) + 1024 * images
+        # The text tokenizer cannot measure multimodal tokens.
+        return self._token_count(self._context_prompt(text_body)) + media_tokens
 
     def _input_ceiling(self, capacity):
         reserve = min(8192, max(512, capacity // 4))
@@ -735,7 +751,7 @@ class LlamaClient:
             # Use text weights only to choose a batch, then verify with the real tokenizer.
             weights = [
                 len(json.dumps(_text_message(m), ensure_ascii=False))
-                + 4096 * len(m.get("image_parts", ()))
+                + 4096 * len(m.get("media_parts", ()))
                 for m in messages
             ]
             goal = sum(weights) * (size - target) / size
@@ -968,7 +984,8 @@ class LlamaClient:
         on_context_trim=None,
         context_user_content=None,
         expand_context=False,
-        image_paths=(),
+        media_paths=(),
+        local_video_decoder=False,
         pdf_pages=False,
         pdf_ocr=False,
         knowledge_tools=False,
@@ -1009,19 +1026,13 @@ class LlamaClient:
             history = list(messages)
             files = ChatFiles(Path(documents).parent) if documents is not None else None
             vision = files is not None and self.vision_enabled
-            if vision and image_paths:
-                images = []
-                for path in image_paths:
-                    if stopped():
-                        return "", "", None
-                    try:
-                        images.append(_image_part(*files.view_image(path)))
-                    except (ValueError, OSError) as exc:
-                        on_notice(f"Could not attach image {path}: {exc}")
-                if images:
-                    history[-1] = {**history[-1], "image_parts": images}
-            elif any(pdf_page_reference(path) for path in image_paths):
-                on_notice("PDF page images need vision. Extracted PDF text is still available.")
+            if files is not None and media_paths:
+                history[-1] = self._attach_media(
+                    history[-1], files, media_paths, stopped, on_notice,
+                    offer_dependency, local_video_decoder,
+                )
+                if stopped():
+                    return "", "", None
             self._context_current = id(
                 next((m for m in reversed(history) if m["role"] == "user"), None)
             )
@@ -1208,7 +1219,7 @@ class LlamaClient:
                             )
                             output = json.dumps(result)
                             if image:
-                                tool_message["image_parts"] = [_image_part(*image)]
+                                tool_message["media_parts"] = [_media_part(*image)]
                         except (KeyError, OSError, ValueError, TypeError) as exc:
                             output = json.dumps({"error": f"Could not inspect file: {exc}"})
                     elif name == "view_memories" and memory_view is not None and (
@@ -1267,6 +1278,62 @@ class LlamaClient:
                 if reasoning:
                     on_thinking("\n\n")
             return answer, reasoning, None
+
+    def _attach_media(
+        self, message, files, paths, stopped, notice, offer_dependency, local_decoder,
+    ):
+        parts, skipped_videos, sampled_videos = [], [], []
+        size_left, duration_left = VIDEO_REQUEST_LIMIT, VIDEO_DURATION_LIMIT
+        for path in paths:
+            if stopped():
+                break
+            if video_mime_type(path):
+                try:
+                    if not self.video_enabled:
+                        raise ValueError("The connected model server does not support video input.")
+                    mime, data, duration, original_duration = retry_with_dependency_setup(
+                        partial(
+                            files.roots["documents"].video, path.removeprefix("documents/"),
+                            size_limit=size_left, duration_limit=duration_left,
+                            local_decoder=local_decoder,
+                        ),
+                        offer_dependency,
+                    )
+                except VideoLimitError as exc:
+                    notice(str(exc))
+                    skipped_videos.append(path)
+                except (ValueError, OSError) as exc:
+                    notice(f"Video skipped: {exc}")
+                    skipped_videos.append(path)
+                else:
+                    parts.append(_media_part(mime, data))
+                    size_left -= len(data)
+                    duration_left -= duration
+                    if original_duration is not None:
+                        notice("Video sampled for the model.")
+                        sampled_videos.append(
+                            f"{json.dumps(path, ensure_ascii=False)}: {original_duration:.1f}s "
+                            f"original shown as {duration:.1f}s without audio"
+                        )
+            elif self.vision_enabled:
+                try:
+                    parts.append(_media_part(*files.view_image(path)))
+                except (ValueError, OSError) as exc:
+                    notice(f"Could not attach image {path}: {exc}")
+            elif pdf_page_reference(path):
+                notice("PDF page images need vision. Extracted PDF text is still available.")
+        if skipped_videos:
+            message = {**message, "content": (
+                message["content"] + "\n\n[Video input unavailable for: "
+                + json.dumps(skipped_videos, ensure_ascii=False)
+                + ". Do not infer their contents. You can still embed these files for playback.]"
+            )}
+        if sampled_videos:
+            message = {**message, "content": (
+                message["content"] + "\n\n[Sampled across the full video: "
+                + "; ".join(sampled_videos) + ".]"
+            )}
+        return {**message, "media_parts": parts} if parts else message
 
     def _stream_turn(
         self,
@@ -1366,16 +1433,16 @@ class LlamaClient:
                     self._on_context(False)
         capture = getattr(self, "_capture", None)
         request_messages = body["messages"]
-        has_images = any("image_parts" in message for message in request_messages)
+        has_media = any("media_parts" in message for message in request_messages)
         if capture:
-            # Keep attachment references and tool calls in the log without image copies.
+            # Keep attachment references and tool calls in the log without media bytes.
             logged = (
                 {**body, "messages": [_text_message(message) for message in request_messages]}
-                if has_images
+                if has_media
                 else body
             )
             capture.write("request", url=self.chat_url, body=logged)
-        if has_images:
+        if has_media:
             body = {
                 **body,
                 "messages": [_multimodal_message(message) for message in request_messages],

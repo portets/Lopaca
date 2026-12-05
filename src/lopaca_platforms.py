@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 class SystemDependency(Enum):
     DESKTOP_RUNTIME = "GTK and libadwaita"
     TESSERACT = "Tesseract"
+    FFMPEG = "FFmpeg"
     PYTHON_VENV = "Python virtual environment support"
     PYTHON_BUILD_TOOLS = "Python build tools"
     PYTHON_PROJECT = "Python project tools"
@@ -51,6 +52,7 @@ RECOMMENDED_SYSTEM_DEPENDENCIES = (
 _APT_PACKAGES = {
     SystemDependency.DESKTOP_RUNTIME: ("python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1"),
     SystemDependency.TESSERACT: ("tesseract-ocr",),
+    SystemDependency.FFMPEG: ("ffmpeg",),
     SystemDependency.PYTHON_VENV: ("python3-venv",),
     SystemDependency.PYTHON_BUILD_TOOLS: ("build-essential", "python3-dev"),
     SystemDependency.PYTHON_PROJECT: ("python3-venv", "build-essential", "python3-dev"),
@@ -133,6 +135,7 @@ _FEDORA_JDK = "java-25-openjdk-devel"
 _FEDORA_PACKAGES = {
     SystemDependency.DESKTOP_RUNTIME: ("python3-gobject", "gtk4", "libadwaita"),
     SystemDependency.TESSERACT: ("tesseract", "tesseract-langpack-eng"),
+    SystemDependency.FFMPEG: ("ffmpeg-free",),
     SystemDependency.PYTHON_VENV: (_FEDORA_VENV,),
     SystemDependency.PYTHON_BUILD_TOOLS: _FEDORA_PYTHON_BUILD_TOOLS,
     SystemDependency.PYTHON_PROJECT: (_FEDORA_VENV, *_FEDORA_PYTHON_BUILD_TOOLS),
@@ -175,6 +178,7 @@ _ARCH_JDK = "jdk21-openjdk"
 _ARCH_PACKAGES = {
     SystemDependency.DESKTOP_RUNTIME: ("python-gobject", "gtk4", "libadwaita"),
     SystemDependency.TESSERACT: ("tesseract", "tesseract-data-eng"),
+    SystemDependency.FFMPEG: ("ffmpeg",),
     # Arch's Python package includes the headers, venv and the bundled pip wheel.
     SystemDependency.PYTHON_VENV: ("python",),
     SystemDependency.PYTHON_BUILD_TOOLS: _ARCH_BUILD_TOOLS,

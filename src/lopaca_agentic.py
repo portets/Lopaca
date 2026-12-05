@@ -27,13 +27,18 @@ from threading import Lock
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from lopaca_images import (
+from lopaca_media import (
     NATIVE_IMAGE_MIMES,
+    check_video_size,
     image_mime_type,
     image_to_png,
     pdf_page_image,
     pdf_page_reference,
     read_image,
+    read_video,
+    validate_video_container,
+    video_mime_type,
+    video_thumbnail,
 )
 from lopaca_platforms import MissingDependencyError
 from lopaca_project_libraries import (
@@ -113,6 +118,10 @@ def image_attachment_note(paths):
     if any(pdf_page_reference(path) for path in paths):
         note += " PDF images use #page=N. Cite the PDF filename and that page number."
     return note
+
+
+def video_attachment_note(paths):
+    return "\n\n[Video files attached: " + json.dumps(paths, ensure_ascii=False) + "]"
 
 
 def get_osinfo():
@@ -596,6 +605,8 @@ class DocumentFiles:
             yield stream, info.st_size
 
     def text(self, name):
+        if video_mime_type(name):
+            raise ValueError("Attach the video to a message to have a compatible model inspect it.")
         suffix = document_suffix(PurePosixPath(name))
         limit = archive_size_limit(suffix) if suffix in ARCHIVE_SUFFIXES else 2 * 1024 * 1024
         if suffix == ".pdf":
@@ -642,6 +653,22 @@ class DocumentFiles:
             raise ValueError("Unsupported image format.")
         with self._open_file(name) as (stream, _):
             return mime, read_image(stream, mime)
+
+    def video(self, name, **limits):
+        with self._open_file(name) as (stream, size):
+            return read_video(stream, name, size, **limits)
+
+    def attachment_preview(self, name, size):
+        if not video_mime_type(name):
+            return self.image(name)
+        with self.playback_video(name) as stream:
+            return video_thumbnail(stream, name, size)
+
+    def playback_video(self, name):
+        with self._open_file(name) as (stream, size):
+            check_video_size(size)
+            validate_video_container(video_mime_type(name), os.pread(stream.fileno(), 8, 0))
+            return os.fdopen(os.dup(stream.fileno()), "rb")
 
     def read_file(self, path, start_line=1, line_count=100):
         return _line_excerpt(path, self.text(path).splitlines(), start_line, line_count)
@@ -695,10 +722,13 @@ class DocumentFiles:
                 name_matches = not query or needle in (
                     relative if case_sensitive else relative.casefold()
                 )
-                if image_mime_type(relative):
+                if (kind := (
+                    "video" if video_mime_type(relative)
+                    else "image" if image_mime_type(relative) else None
+                )):
                     if name_matches:
                         with suppress(OSError, ValueError), self._open_file(relative):
-                            matches.append({"path": relative, "kind": "image"})
+                            matches.append({"path": relative, "kind": kind})
                     continue
                 try:
                     text = self.text(relative)
@@ -1297,6 +1327,8 @@ class ChatFiles:
                     lines.extend(message.get("content", "").splitlines())
                     if images := message.get("images"):
                         lines.append(image_attachment_note(images).strip())
+                    if videos := message.get("videos"):
+                        lines.append(video_attachment_note(videos).strip())
                     if number is None:
                         lines.append("")
             result = _line_excerpt(path, lines, start_line, line_count)

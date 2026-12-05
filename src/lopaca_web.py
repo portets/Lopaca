@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import logging
+import os
 import re
 import shutil
 import socket
@@ -23,7 +24,7 @@ from importlib.util import find_spec
 from ipaddress import ip_address
 from itertools import islice
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock
 from time import monotonic, sleep, time
 from urllib.error import HTTPError
@@ -31,7 +32,14 @@ from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from warnings import catch_warnings, filterwarnings
 
-from lopaca_images import IMAGE_SIZE_LIMIT, supported_image_mimes
+from lopaca_media import (
+    IMAGE_SIZE_LIMIT,
+    VIDEO_SIZE_LIMIT,
+    VideoLimitError,
+    supported_image_mimes,
+    validate_video_container,
+    video_mime_type,
+)
 from lopaca_settings import APP_DIR
 
 KNOWLEDGE_PACK_URL_PREFIX = "https://huggingface.co/datasets/"
@@ -524,6 +532,20 @@ def fetch_web_image(url):
     return mimes.get(headers.get_content_type()), data
 
 
+def fetch_web_video(url):
+    mime = video_mime_type(unquote(urlsplit(url).path))
+    if not mime:
+        raise ValueError("Use a direct MP4 or WebM link.")
+    with TemporaryFile(dir=APP_DIR if APP_DIR.is_dir() else None) as file:
+        _download_public(
+            url, mime, {mime, "application/octet-stream"}, VIDEO_SIZE_LIMIT,
+            standard_ports=True, timeout=300, output=file,
+        )
+        file.seek(0)
+        validate_video_container(mime, os.pread(file.fileno(), 8, 0))
+        return os.fdopen(os.dup(file.fileno()), "rb")
+
+
 def _probe_image(url, stopped):
     with suppress(OSError, ValueError):
         _, _, sample = _download_public(
@@ -536,9 +558,13 @@ def _probe_image(url, stopped):
 
 def _download_public(
     url, accept, formats, size_limit, *, standard_ports=False, sample=False,
-    timeout=_DOWNLOAD_TIMEOUT, stopped=lambda: False, sites=(),
+    timeout=_DOWNLOAD_TIMEOUT, stopped=lambda: False, sites=(), output=None,
 ):
     deadline = monotonic() + (_PAGE_CHECK_TIMEOUT if sample else timeout)
+    too_large = (
+        ValueError("The web response is too large.") if output is None
+        else VideoLimitError("File size too large")
+    )
     for _ in range(5):
         if stopped():
             raise InterruptedError("Web request interrupted.")
@@ -572,19 +598,24 @@ def _download_public(
                             f"The URL returned an unsupported content type: {content_type}."
                         )
                     if response.length is not None and response.length > size_limit:
-                        raise ValueError("The web response is too large.")
+                        raise too_large
                     if sample:
                         return url, response.headers, response.read1(1024)
-                    data = bytearray()
-                    while chunk := response.read1(min(65536, size_limit + 1 - len(data))):
-                        data.extend(chunk)
-                        if len(data) > size_limit:
-                            raise ValueError("The web response is too large.")
+                    data = bytearray() if output is None else None
+                    received = 0
+                    while chunk := response.read1(min(65536, size_limit + 1 - received)):
+                        received += len(chunk)
+                        if received > size_limit:
+                            raise too_large
+                        if output is None:
+                            data.extend(chunk)
+                        else:
+                            output.write(chunk)
                         if stopped():
                             raise InterruptedError("Web request interrupted.")
                         if monotonic() >= deadline:
                             raise TimeoutError("Web download timed out.")
-                    return url, response.headers, bytes(data)
+                    return url, response.headers, bytes(data) if data is not None else None
         except http.client.HTTPException as exc:
             raise OSError("Invalid response from the web host.") from exc
     raise ValueError("Too many web redirects.")

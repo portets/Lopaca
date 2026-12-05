@@ -33,18 +33,12 @@ from lopaca_agentic import (
     prepare_command,
     run_command,
     scan_command,
+    video_attachment_note,
     workspace_command,
     write_file,
 )
 from lopaca_embeddings import RecallEmbeddings
 from lopaca_history import HistoryIndex, exact_archive_pointer
-from lopaca_images import (
-    image_file_extensions,
-    image_mime_type,
-    pdf_page_reference,
-    pdf_renderer_available,
-    web_image_filename,
-)
 from lopaca_knowledge import KnowledgeStore, knowledge_source_pointers, knowledge_topic_turns
 from lopaca_llama_client import (
     TOOL_LIMIT_ERROR,
@@ -54,6 +48,16 @@ from lopaca_llama_client import (
     recent_messages,
     source_note,
     thinking_parameters,
+)
+from lopaca_media import (
+    VideoLimitError,
+    check_video_attachment,
+    image_file_extensions,
+    image_mime_type,
+    pdf_page_reference,
+    pdf_renderer_available,
+    video_mime_type,
+    web_image_filename,
 )
 from lopaca_memory import (
     MEMORY_INSTRUCTION,
@@ -1300,7 +1304,7 @@ class ChatController:
         finished.wait()
         connected, props = self._probe_connection()
         props = props or {}
-        self.client.vision_enabled = props.get("modalities", {}).get("vision") is True
+        self.client.set_modalities(props.get("modalities", {}))
         capacity = props.get("default_generation_settings", {}).get("n_ctx")
         if isinstance(capacity, int) and capacity > 0:
             self.client.context_capacity = self._generation_context_capacity = capacity
@@ -2406,7 +2410,7 @@ class ChatController:
         for client in (self.client, self._indexing_client, self.history_index.client):
             client.no_thinking_sampling = sampling
         if not connected:
-            self.client.vision_enabled = False
+            self.client.set_modalities({})
         if connected:
             self.was_connected = True
             self._finish_first_launch()
@@ -2478,7 +2482,7 @@ class ChatController:
                 if self._reported_server_version != reported:
                     self._reported_server_version = reported
                     self.view.refresh_model_configuration()
-        self.client.vision_enabled = props.get("modalities", {}).get("vision") is True
+        self.client.set_modalities(props.get("modalities", {}))
         capacity = props.get("default_generation_settings", {}).get("n_ctx")
         if isinstance(capacity, int) and capacity > 0:
             self.client.context_capacity = capacity
@@ -2812,7 +2816,7 @@ class ChatController:
             self._document_imports.pop(chat_id, None)
         if not self._document_imports:
             self.view.set_background_activity("document_import", "", 15)
-        if any(image_mime_type(path) for path in ready.result()):
+        if any(image_mime_type(path) or video_mime_type(path) for path in ready.result()):
             self._remember_chat_vision(chat_id)
         self._drain_messages()
         return False
@@ -2820,6 +2824,7 @@ class ChatController:
     def _add_documents(self, paths, chat_id):
         supported, skipped = [], []
         missing = {}
+        media_notices = {}
         destination = self.store.documents(chat_id)
         reserved = set()
         for path in map(Path, paths):
@@ -2839,6 +2844,16 @@ class ChatController:
             for item, relative in candidates:
                 if item.is_dir() or item.is_symlink():
                     continue
+                if video_mime_type(item):
+                    try:
+                        check_video_attachment(item)
+                    except VideoLimitError as exc:
+                        media_notices[str(exc)] = None
+                    except (OSError, ValueError):
+                        skipped.append(item)
+                    else:
+                        supported.append((item, relative))
+                    continue
                 try:
                     if not image_mime_type(item) and read_document(
                         item, validate_only=True,
@@ -2847,8 +2862,8 @@ class ChatController:
                         ),
                     ) is None:
                         skipped.append(item)
-                    else:
-                        supported.append((item, relative))
+                        continue
+                    supported.append((item, relative))
                 except MissingDocumentLibraryError as exc:
                     missing.setdefault(str(exc), exc)
         copied = []
@@ -2859,6 +2874,8 @@ class ChatController:
                 self.view.dispatch(self.view.notify, f"Could not add documents: {exc}")
         if copied:
             self._documents_added(destination)
+        for message in media_notices:
+            self.view.dispatch(self.view.notify, message)
         for message in sorted(missing):
             self.view.dispatch(
                 self.view.show_dependency_warning, "Document library required", missing[message],
@@ -3070,19 +3087,21 @@ class ChatController:
         timestamp = time.time()
         message = {"role": "user", "content": text, "timestamp": timestamp}
         attachment_names = {}
-        images = self._attached_images(attached)
+        media = self._attached_media(attached)
         documents = []
         for path in attached:
             if pdf_page_reference(path):
                 continue
             name, folder_suffix, _ = path.removeprefix("documents/").partition("/")
             attachment_names.setdefault(name + folder_suffix, None)
-            if not image_mime_type(path):
+            if not (image_mime_type(path) or video_mime_type(path)):
                 documents.append(path)
         if attachment_names:
             message["attachments"] = list(attachment_names)
-        if images:
+        if images := [path for path in media if not video_mime_type(path)]:
             message["images"] = images
+        if videos := [path for path in media if video_mime_type(path)]:
+            message["videos"] = videos
         chat["messages"].append(message)
         chat["updated"] = timestamp
         if chat["title"] == "New chat":
@@ -3137,7 +3156,7 @@ class ChatController:
                 settings["rag_query_expansion"] is True,
                 self._document_imports.get(chat_id, ()),
                 documents,
-                images,
+                media,
                 knowledge_topic_turns(chat["messages"][start:]),
                 previous_sources,
                 previous_archive_sources,
@@ -3161,6 +3180,9 @@ class ChatController:
     ):
         content = build_system_prompt(agent_mode, style, memories=memories)
         content += f"\nCurrent local month: {time.strftime('%B %Y')}."
+        content += (
+            "\nEmbed MP4 or WebM with ![caption](documents/clip.mp4) or a direct video URL."
+        )
         content += (
             "\nAnswer simple follow-ups in context. If you keep revisiting an uncertain fact "
             "that the answer depends on, make one focused lookup in a relevant knowledge pack "
@@ -3208,8 +3230,11 @@ class ChatController:
                     message.get("tool_sources"), memories=settings["global_memories"] is True,
                     rag_sources=message.get("rag_sources"),
                 )
-            elif self.client.vision_enabled and (images := message.get("images")):
-                content += image_attachment_note(images)
+            else:
+                if self.client.vision_enabled and (images := message.get("images")):
+                    content += image_attachment_note(images)
+                if videos := message.get("videos"):
+                    content += video_attachment_note(videos)
             item = {"role": message["role"], "content": content}
             if settings["preserve_reasoning"] is True and message.get("reasoning_content"):
                 item["reasoning_content"] = message["reasoning_content"]
@@ -3217,12 +3242,12 @@ class ChatController:
         return messages
 
     @staticmethod
-    def _attached_images(paths):
-        # A folder import may contain many unrelated images.
+    def _attached_media(paths):
+        # A folder import may contain many unrelated media files.
         return [
             path for path in paths
             if "/" not in path.removeprefix("documents/")
-            and (image_mime_type(path) or pdf_page_reference(path))
+            and (video_mime_type(path) or image_mime_type(path) or pdf_page_reference(path))
         ]
 
     def _remember_chat_vision(self, chat_id):
@@ -3276,7 +3301,7 @@ class ChatController:
             if any(not batch.done() for batch in attachments):
                 break
             attached = [path for batch in attachments for path in batch.result()]
-            if self._attached_images(attached):
+            if self._attached_media(attached):
                 self._remember_chat_vision(chat_id)
             if self._sync_chat_vision(chat_id):
                 break
@@ -3297,7 +3322,7 @@ class ChatController:
         query_expansion,
         imports=(),
         attached=(),
-        images=(),
+        media=(),
         topic_turns=(),
         previous_sources=None,
         previous_archive_sources=(),
@@ -3336,7 +3361,7 @@ class ChatController:
                         agent_mode,
                         query_expansion,
                         attached=attached,
-                        images=images,
+                        media=media,
                         embeddings=embeddings,
                         topic_turns=topic_turns,
                         previous_sources=previous_sources,
@@ -3384,7 +3409,7 @@ class ChatController:
         query_expansion,
         *,
         attached=(),
-        images=(),
+        media=(),
         embeddings=None,
         topic_turns=(),
         previous_sources=None,
@@ -3395,7 +3420,7 @@ class ChatController:
         retrieved = []
         history = messages[:-1]
         previous_queries = [item["content"] for item in history if item["role"] == "user"]
-        plain_prompt = not (attached or images) and messages[-1]["content"] == query
+        plain_prompt = not (attached or media) and messages[-1]["content"] == query
         previous_sources = previous_sources if plain_prompt and previous_sources else {}
         thinking_parameters_for_reply = self._generation_thinking
         if thinking_parameters_for_reply is None:
@@ -3611,7 +3636,8 @@ class ChatController:
             on_context_trim=context_trimmed,
             context_user_content=context_user_content,
             expand_context=self._generation_expanding,
-            image_paths=images,
+            media_paths=media,
+            local_video_decoder=self.model_server.running_config is not None,
             pdf_pages=self._pdf_vision_available(),
             pdf_ocr=pdf_ocr_available,
             knowledge_tools=self._knowledge_tools_available,
@@ -4031,6 +4057,14 @@ class ChatController:
 
 
 def main():
+    # GTK already provides these accessibility modules. A desktop may still
+    # export their names, which GTK-based helpers can inherit from Lopaca.
+    modules = os.environ.get("GTK_MODULES", "").split(os.pathsep)
+    legacy = {"gail", "atk-bridge"}
+    if legacy.intersection(modules):
+        os.environ["GTK_MODULES"] = os.pathsep.join(
+            module for module in modules if module not in legacy
+        )
     with suppress(OSError):
         launch_with_optional_python(APP_DIR)
     from lopaca_ui import Lopaca

@@ -35,7 +35,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
-from lopaca_images import pdf_renderer_available
+from lopaca_media import pdf_renderer_available, video_mime_type
 from lopaca_platforms import MissingDependencyError, SystemDependency
 
 QUERY_EXPANSION_INSTRUCTION = (
@@ -912,6 +912,8 @@ def _archive_text(source, suffix):
 
 def read_document(path, *, validate_only=False, on_warning=None):
     """Read common text encodings, skipping likely binary and unsupported documents."""
+    if video_mime_type(path):
+        return None
     try:
         with path.open("rb") as source:
             return read_document_stream(

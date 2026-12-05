@@ -18,7 +18,7 @@ cp -- "$SCRIPT_DIR/lopaca.sh" "$INSTALL_DIR/"
 # Remove previously shipped modules so they cannot still shadow dependencies after an upgrade.
 rm -f -- "$INSTALL_DIR/"{agentic,embeddings,history,images,knowledge,main,memory}.py \
     "$INSTALL_DIR/"{model_server,packs,rag,settings,storage,ui,web}.py \
-    "$INSTALL_DIR/"{llama_client,markdown_ui,optional_features,project_libraries,server_builds,trained_classifiers}.py
+    "$INSTALL_DIR/"{llama_client,markdown_ui,optional_features,project_libraries,server_builds,trained_classifiers,lopaca_images}.py
 if [[ ! "$SOURCE_DIR/style.md" -ef "$DATA_DIR/style.md" ]]; then
     cp -- "$SOURCE_DIR/style.md" "$DATA_DIR/style.md"
 fi

@@ -12,17 +12,17 @@ from typing import ClassVar
 import gi
 
 from lopaca_agentic import DocumentFiles, get_clock_format
-from lopaca_images import image_mime_type
 from lopaca_markdown_ui import (
     CODE_BLOCK_PATTERN,
     MarkdownText,
-    ReplyImages,
+    ReplyMedia,
     append_code_block,
     append_markdown,
     load_picture,
     plain_prose_span,
     text_copy_button,
 )
+from lopaca_media import image_mime_type, video_mime_type
 from lopaca_model_server import (
     DOWNLOADING_MODEL,
     SAMPLING_FIELDS,
@@ -350,6 +350,30 @@ window.lopaca-main, .transcript-scroll, .transcript {
 }
 .markdown-image picture {
     border-radius: inherit;
+}
+.markdown-video {
+    border-radius: 8px;
+    background-color: #000;
+}
+.markdown-video-body {
+    background-color: #000;
+    background-image: none;
+    padding: 0;
+    min-width: 0;
+    min-height: 0;
+}
+.markdown-video-controls {
+    opacity: 0;
+    border-radius: 0;
+}
+.markdown-video-controls button.flat {
+    border-radius: 0;
+    min-width: 24px;
+    padding: 0 3px;
+}
+.markdown-video:hover .markdown-video-controls,
+.markdown-video-controls:focus-within {
+    opacity: 1;
 }
 .markdown-image-save {
     opacity: 0;
@@ -1032,7 +1056,8 @@ class BubbleLayout(Gtk.LayoutManager):
         if child is None:
             return 0, 0, -1, -1
         width = self._bubble_width(child, for_size if for_size >= 0 else 480)
-        return child.measure(orientation, width)
+        minimum_width = child.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        return child.measure(orientation, max(width, minimum_width))
 
     def do_allocate(self, widget, width, height, baseline):
         child = widget.get_first_child()
@@ -1813,6 +1838,9 @@ class ChatWindow(Adw.ApplicationWindow):
             )
         self._status_separator.set_visible(bool(text))
         self._background_status.set_visible(bool(text))
+        self._background_status.set_tooltip_text(
+            f"Lopaca status\n{text}" if self._notices else "Lopaca status"
+        )
         self._background_status.display(text, animated=bool(text) and not self._notices)
 
     def notify(self, text):
@@ -2608,10 +2636,17 @@ class ChatWindow(Adw.ApplicationWindow):
         button = Gtk.Button(
             has_frame=False, halign=Gtk.Align.END, css_classes=["message-attachment-button"]
         )
-        # llama-server accepts several image parts in a single vision request.
-        show_previews = len(attachments) <= 3 and all(map(image_mime_type, attachments))
+        show_previews = len(attachments) <= 3 and all(
+            image_mime_type(name) or video_mime_type(name) for name in attachments
+        )
         if show_previews:
-            label = "Image" if len(attachments) == 1 else "Images"
+            video_count = sum(bool(video_mime_type(name)) for name in attachments)
+            if not video_count:
+                label = "Image" if len(attachments) == 1 else "Images"
+            elif video_count == len(attachments):
+                label = "Video" if len(attachments) == 1 else "Videos"
+            else:
+                label = "Images and videos"
             tooltip = ["Open documents folder"]
         elif len(attachments) == 1:
             label = attachment_display_name(attachments[0], 32)
@@ -2667,12 +2702,13 @@ class ChatWindow(Adw.ApplicationWindow):
             picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
 
         load_picture(
-            picture, lambda: DocumentFiles(folder).image(name), (size, size), display, picture.hide
+            picture, lambda: DocumentFiles(folder).attachment_preview(name, size),
+            (size, size), display, picture.hide,
         )
         return picture
 
     def _reply_images(self, chat_id):
-        return ReplyImages(
+        return ReplyMedia(
             DocumentFiles(self.controller.store.documents(chat_id)),
             lambda url: self.controller.save_web_image(url, chat_id),
             saves=self.controller.web_image_saves.setdefault(chat_id, {}),
@@ -2887,7 +2923,7 @@ class ChatWindow(Adw.ApplicationWindow):
         answer = answer.strip()
         self._response_row.message_text = answer
         if (
-            self.current_answer.images.requests
+            (self.current_answer.images.requests or self.current_answer.images.has_video)
             and not self._answer_committed
             and self._stream_code is None
             and not CODE_BLOCK_PATTERN.search(answer)
@@ -5258,7 +5294,7 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def show_document_warning(self, paths):
         detail = (
-            "Readable text, supported documents, and supported images can be added. "
+            "Readable text, supported documents, images, and videos can be added. "
             "These files are unsupported or could not be read and were not copied:\n\n"
             + "\n".join(str(path) for path in paths)
         )

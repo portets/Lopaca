@@ -10,7 +10,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from lopaca_images import NATIVE_IMAGE_MIMES, image_mime_type, image_to_png, read_image
+from lopaca_media import NATIVE_IMAGE_MIMES, image_mime_type, image_to_png, read_image
 from lopaca_settings import CHAT_SORT_OPTIONS, CHATS_DIR, CONVERSATION_STYLE_OPTIONS, Settings
 
 
