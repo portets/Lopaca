@@ -5,6 +5,7 @@ import errno
 import hashlib
 import http.client
 import json
+import logging
 import re
 import shutil
 import socket
@@ -707,6 +708,7 @@ class WebSearch:
                     if not links_only else None
                 ) or self._search(query, focus, links_only)
         except ImportError as exc:
+            logging.getLogger(__name__).exception("Could not import optional web search libraries")
             raise OSError(
                 "Web search libraries could not load. Reinstall Optional Features."
             ) from exc

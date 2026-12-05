@@ -6,7 +6,6 @@ import os
 import site
 import subprocess
 import sys
-import sysconfig
 from contextlib import suppress
 from http.client import HTTPException
 from importlib import invalidate_caches
@@ -64,6 +63,13 @@ for name, requirement in json.loads(sys.argv[1]).items():
             else:
                 continue
         import_module(name)
+        if name == "ddgs":
+            # DDGS defers importing the search implementation until first use.
+            from ddgs import DDGS
+            from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
+            getattr(DDGS, "news")
+        elif name == "trafilatura":
+            from trafilatura import extract, load_html
         package, _, minimum = requirement.partition(">=")
         if minimum:
             target = tuple(map(int, minimum.split(".")))
@@ -104,10 +110,13 @@ def activate_optional_packages(folder):
     if not python or python.resolve() != Path(sys.executable).resolve():
         return False
 
-    prefix = str(python.parent.parent)
-    scheme = sysconfig.get_paths("venv", vars={"base": prefix, "platbase": prefix})
-    library_paths = dict.fromkeys((scheme["purelib"], scheme["platlib"]))
-    directories = [path for path in library_paths if Path(path).is_dir()]
+    # Let the venv's startup choose its actual site paths. Distributions can differ
+    # in their lib/lib64 layout and in the site paths used inside an environment.
+    library_paths = json.loads(_run([
+        str(python), "-I", "-c",
+        "import json, site, sys; print(json.dumps(site.getsitepackages([sys.prefix])))",
+    ]).splitlines()[-1])
+    directories = [path for path in dict.fromkeys(library_paths) if Path(path).is_dir()]
     system_sites = {*site.getsitepackages(), site.getusersitepackages()}
     for directory in reversed(directories):
         if directory in sys.path:
